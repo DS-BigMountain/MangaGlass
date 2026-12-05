@@ -211,6 +211,7 @@ public final class CaptureService extends Service {
                     continuousPhase = ContinuousPhase.TRANSLATING;
                 } else {
                     overlay.screenshot(screenshot);
+                    setOverlayFocusable(true);
                 }
                 startTranslation(token);
                 return;
@@ -249,11 +250,28 @@ public final class CaptureService extends Service {
         } catch (Exception e) { if (gate.state()==SessionGate.State.WORKING) handleFailure("截屏失败，请退出后重新开启"); }
     }
     private WindowManager.LayoutParams fullParams() {
-        return overlayParams(false);
+        return overlayParams(false, false);
+    }
+    private WindowManager.LayoutParams fullParams(boolean focusable) {
+        return overlayParams(false, focusable);
     }
     private WindowManager.LayoutParams overlayParams(boolean touchThrough) {
-        int flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN;
-        if (touchThrough) flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+        return overlayParams(touchThrough, false);
+    }
+    static int overlayWindowFlags(boolean touchThrough, boolean focusable) {
+        int flags = WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN;
+        if (touchThrough) {
+            flags |= WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE | WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
+        } else if (focusable) {
+            // Focusable overlay intercepts system back gestures/keys without interacting with the IME.
+            flags |= WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM;
+        } else {
+            flags |= WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
+        }
+        return flags;
+    }
+    private WindowManager.LayoutParams overlayParams(boolean touchThrough, boolean focusable) {
+        int flags = overlayWindowFlags(touchThrough, focusable);
         WindowManager.LayoutParams params = new WindowManager.LayoutParams(-1,-1,WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
                 flags,PixelFormat.TRANSLUCENT);
         params.gravity=Gravity.TOP | Gravity.LEFT;
@@ -265,6 +283,22 @@ public final class CaptureService extends Service {
         if (Build.VERSION.SDK_INT>=28) params.layoutInDisplayCutoutMode=WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
         if (Build.VERSION.SDK_INT>=30) { params.setFitInsetsTypes(0); params.layoutInDisplayCutoutMode=WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS; }
         return params;
+    }
+    private void setOverlayFocusable(boolean focusable) {
+        if (overlay == null || !overlay.isAttachedToWindow()) return;
+        try {
+            windows.updateViewLayout(overlay, fullParams(focusable));
+            if (focusable) {
+                TranslationOverlay target = overlay;
+                target.requestFocus();
+                target.post(() -> {
+                    if (overlay == target && target.isAttachedToWindow()) {
+                        target.requestFocus();
+                        target.refreshBackCallback();
+                    }
+                });
+            }
+        } catch (Exception ignored) { }
     }
     private void showBall() {
         ball = new TextView(windowContext); ball.setGravity(Gravity.CENTER); ball.setTextSize(21); ball.setTextColor(Color.WHITE);
@@ -414,6 +448,8 @@ public final class CaptureService extends Service {
                     gate.togglePreview();
                     if(overlay!=null) overlay.peeking(gate.state()==SessionGate.State.PEEKING);
                 }
+            }, () -> {
+                if(!tearingDown && !continuousMode && gate.state()!=SessionGate.State.IDLE) clearPage();
             });
             overlay.setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
             windows.addView(overlay,fullParams());

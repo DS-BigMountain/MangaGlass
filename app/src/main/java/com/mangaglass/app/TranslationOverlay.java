@@ -2,8 +2,10 @@ package com.mangaglass.app;
 
 import android.content.Context;
 import android.graphics.*;
+import android.os.Build;
 import android.text.TextPaint;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewConfiguration;
@@ -14,8 +16,6 @@ import com.mangaglass.app.OverlayLayout.Label;
 
 /** 冻结画面的触摸代理。原图预览只改变绘制，窗口触摸标志保持固定。 */
 public final class TranslationOverlay extends FrameLayout {
-    /** 聚焦阅读时译文块之外画面的压暗比例，约 55%。 */
-    private static final int FOCUS_DIM = 0x8c000000;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final TextPaint text = new TextPaint(Paint.ANTI_ALIAS_FLAG);
     private final List<Label> labels = new ArrayList<>();
@@ -29,33 +29,34 @@ public final class TranslationOverlay extends FrameLayout {
     private float downX, downY;
     private boolean moved, longPressed;
     private Label pressed;
-    /** 当前聚焦阅读的译文块；为空表示整页译文模式。 */
-    private Label focused;
-    /** 双击判定：记录上一次点中的译文块与时刻。 */
-    private Label lastTapLabel;
-    private long lastTapAt;
     private View reader;
     private View unplacedPanel;
     private TranslationTiming frameTiming;
     private Runnable frameFinished;
     private final Runnable toggle;
+    private final Runnable back;
+    private Object backCallback;
     private final Runnable hold = () -> {
         if (!moved && pressed != null && !busy && !peeking) {
-            longPressed = true; lastTapLabel = null; showReader(pressed);
+            longPressed = true; showReader(pressed);
             performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS);
         }
     };
-    public TranslationOverlay(Context context) { this(context, () -> {}); }
-    public TranslationOverlay(Context context, Runnable toggle) {
-        super(context); this.toggle = toggle; setWillNotDraw(false); setClickable(true);
-        setContentDescription("翻译画面，点按切换原图预览，点击悬浮球退出");
+    public TranslationOverlay(Context context) { this(context, () -> {}, () -> {}); }
+    public TranslationOverlay(Context context, Runnable toggle) { this(context, toggle, () -> {}); }
+    public TranslationOverlay(Context context, Runnable toggle, Runnable back) {
+        super(context);
+        this.toggle = toggle == null ? () -> {} : toggle;
+        this.back = back == null ? () -> {} : back;
+        setWillNotDraw(false); setClickable(true); setFocusable(true); setFocusableInTouchMode(true);
+        setContentDescription("翻译画面，点按切换原图预览，返回或点击悬浮球退出");
         setLayerType(View.LAYER_TYPE_SOFTWARE, null);
     }
     public void screenshot(Bitmap bitmap) {
         frameTiming=null; frameFinished=null;
         screenshot = bitmap; bitmapBounds.set(0,0,bitmap.getWidth(),bitmap.getHeight());
         labels.clear(); unplaced.clear(); removeUnplacedPanel(); closeReader();
-        focused=null; lastTapLabel=null; invalidate();
+        invalidate();
     }
     public void screenCoordinates(boolean value) {
         screenCoordinates = value; screenLocation[0] = 0; screenLocation[1] = 0; invalidate();
@@ -63,8 +64,66 @@ public final class TranslationOverlay extends FrameLayout {
     public void continuousMode(boolean value) {
         continuous = value;
         setClickable(!value);
-        if (value) { closeReader(); focused = null; peeking = false; removeUnplacedPanel(); }
+        setFocusable(!value);
+        setFocusableInTouchMode(!value);
+        if (value) {
+            unregisterBackCallback();
+            closeReader(); peeking = false; removeUnplacedPanel();
+        } else if (isAttachedToWindow()) {
+            registerBackCallback();
+        }
         invalidate();
+    }
+    @Override protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        if (!continuous) registerBackCallback();
+    }
+    @Override protected void onDetachedFromWindow() {
+        unregisterBackCallback();
+        super.onDetachedFromWindow();
+    }
+    void refreshBackCallback() {
+        if (continuous || !isAttachedToWindow()) return;
+        unregisterBackCallback();
+        registerBackCallback();
+    }
+    private void registerBackCallback() {
+        if (Build.VERSION.SDK_INT < 33 || continuous || backCallback != null) return;
+        backCallback = Api33Back.register(this, this::handleBack);
+    }
+    private void unregisterBackCallback() {
+        if (Build.VERSION.SDK_INT < 33 || backCallback == null) return;
+        Api33Back.unregister(this, backCallback);
+        backCallback = null;
+    }
+    boolean handleBack() {
+        if (continuous) return false;
+        if (reader != null) {
+            closeReader();
+            if (isAttachedToWindow()) requestFocus();
+            return true;
+        }
+        back.run();
+        return true;
+    }
+    @Override public boolean dispatchKeyEvent(KeyEvent event) {
+        if (!continuous && event != null && event.getKeyCode() == KeyEvent.KEYCODE_BACK) {
+            KeyEvent.DispatcherState state = getKeyDispatcherState();
+            if (state == null) {
+                if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) handleBack();
+                return true;
+            }
+            if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+                state.startTracking(event, this);
+                return true;
+            }
+            if (event.getAction() == KeyEvent.ACTION_UP && state.isTracking(event) && !event.isCanceled()) {
+                handleBack();
+                return true;
+            }
+            return true;
+        }
+        return super.dispatchKeyEvent(event);
     }
     public void progress(String value) {
         String next = value == null ? "" : value;
@@ -94,7 +153,6 @@ public final class TranslationOverlay extends FrameLayout {
     }
     public void peeking(boolean value) {
         closeReader(); peeking = value;
-        if (value) focused = null;
         if(unplacedPanel!=null) unplacedPanel.setVisibility(value ? View.GONE : View.VISIBLE);
         setContentDescription(value ? "原图预览，点画面恢复译文" : "译文覆盖，点画面预览原图"); invalidate();
     }
@@ -114,7 +172,6 @@ public final class TranslationOverlay extends FrameLayout {
     }
     void prepared(OverlayLayout prepared) {
         labels.clear(); unplaced.clear(); removeUnplacedPanel(); closeReader();
-        focused = null; lastTapLabel = null;
         if (!continuous && (screenshot == null || screenshot.isRecycled())) return;
         labels.addAll(prepared.labels); unplaced.addAll(prepared.unplaced);
         if(!continuous && !unplaced.isEmpty()) {
@@ -173,8 +230,6 @@ public final class TranslationOverlay extends FrameLayout {
             }
             canvas.restore();
         }
-        if (focused != null && !peeking && !busy && !continuous && hasBitmap)
-            drawFocusDim(canvas);
         if (peeking) {
             paint.setColor(0xff34c759); paint.setStyle(Paint.Style.STROKE); paint.setStrokeWidth(Ui.dp(getContext(),1.5f));
             paint.setShadowLayer(Ui.dp(getContext(),5),0,0,0xff34c759);
@@ -217,47 +272,6 @@ public final class TranslationOverlay extends FrameLayout {
             if (!label.coverOnly && label.bounds.contains((int)(x + screenLocation[0]), (int)(y + screenLocation[1]))) return label;
         }
         return null;
-    }
-    /** 聚焦阅读：压暗当前译文块之外的画面，点按后恢复整页译文。 */
-    private void focus(Label label) {
-        if (label == null) return;
-        focused = label;
-        lastTapLabel = null;
-        setContentDescription("聚焦译文，点按恢复整页译文");
-        invalidate();
-    }
-    private void exitFocusMode() {
-        if (focused == null) return;
-        focused = null;
-        setContentDescription(peeking ? "原图预览，点画面恢复译文" : "译文覆盖，点画面预览原图");
-        invalidate();
-    }
-    /** 触摸点与译文块的命中判定；屏幕坐标与截图坐标在此对齐。 */
-    private boolean contains(Label label, float x, float y) {
-        if (label == null) return false;
-        if (screenCoordinates) getLocationOnScreen(screenLocation);
-        int offsetX = screenCoordinates ? screenLocation[0] : 0;
-        int offsetY = screenCoordinates ? screenLocation[1] : 0;
-        return label.bounds.contains((int)(x + offsetX), (int)(y + offsetY));
-    }
-    /** 聚焦遮罩绘制：四块矩形围出当前译文块，块内画面保持原亮度。 */
-    private void drawFocusDim(Canvas canvas) {
-        int offsetX = screenCoordinates ? screenLocation[0] : 0;
-        int offsetY = screenCoordinates ? screenLocation[1] : 0;
-        int left = Math.max(0, Math.min(getWidth(), focused.bounds.left - offsetX));
-        int top = Math.max(0, Math.min(getHeight(), focused.bounds.top - offsetY));
-        int right = Math.max(0, Math.min(getWidth(), focused.bounds.right - offsetX));
-        int bottom = Math.max(0, Math.min(getHeight(), focused.bounds.bottom - offsetY));
-        if (right < left) { int swap = left; left = right; right = swap; }
-        if (bottom < top) { int swap = top; top = bottom; bottom = swap; }
-        paint.setShader(null);
-        paint.setStyle(Paint.Style.FILL);
-        paint.setAlpha(255);
-        paint.setColor(FOCUS_DIM);
-        canvas.drawRect(0, 0, getWidth(), top, paint);
-        canvas.drawRect(0, bottom, getWidth(), getHeight(), paint);
-        canvas.drawRect(0, top, left, bottom, paint);
-        canvas.drawRect(right, top, getWidth(), bottom, paint);
     }
     private void showReader(Label label) {
         showReader("完整译文",label.fullText());
@@ -302,31 +316,7 @@ public final class TranslationOverlay extends FrameLayout {
                 removeCallbacks(hold);
                 if (!moved && !longPressed) {
                     if (reader != null) closeReader();
-                    else if (focused != null) { exitFocusMode(); lastTapLabel = null; }
-                    else if (pressed != null) {
-                        long now = android.os.SystemClock.uptimeMillis();
-                        if (lastTapLabel == pressed && now - lastTapAt <= ViewConfiguration.getDoubleTapTimeout()) {
-                            // 同一译文块上的第二击进入聚焦：先恢复译文，再压暗块外区域。
-                            performClick();
-                            focus(pressed);
-                        } else {
-                            lastTapLabel = pressed;
-                            lastTapAt = now;
-                            performClick();
-                        }
-                    } else {
-                        Label previous = lastTapLabel;
-                        long now = android.os.SystemClock.uptimeMillis();
-                        if (previous != null && now - lastTapAt <= ViewConfiguration.getDoubleTapTimeout()
-                                && contains(previous, event.getX(), event.getY())) {
-                            // 首击已切到原图预览，此处第二击恢复译文并聚焦该块。
-                            performClick();
-                            focus(previous);
-                        } else {
-                            lastTapLabel = null;
-                            performClick();
-                        }
-                    }
+                    else performClick();
                 }
                 pressed = null; return true;
             case MotionEvent.ACTION_CANCEL: removeCallbacks(hold); pressed = null; return true;
@@ -334,5 +324,25 @@ public final class TranslationOverlay extends FrameLayout {
         }
     }
     @Override public boolean performClick() { super.performClick(); toggle.run(); return true; }
-    public void release() { frameTiming=null; frameFinished=null; removeCallbacks(hold); pressed = null; focused = null; lastTapLabel = null; closeReader(); removeUnplacedPanel(); unplaced.clear(); screenshot = null; labels.clear(); }
+    public void release() { unregisterBackCallback(); frameTiming=null; frameFinished=null; removeCallbacks(hold); pressed = null; closeReader(); removeUnplacedPanel(); unplaced.clear(); screenshot = null; labels.clear(); }
+
+    private static final class Api33Back {
+        @android.annotation.SuppressLint("NewApi")
+        static Object register(View view, Runnable action) {
+            android.window.OnBackInvokedDispatcher dispatcher = view.findOnBackInvokedDispatcher();
+            if (dispatcher == null) return null;
+            android.window.OnBackInvokedCallback callback = action::run;
+            dispatcher.registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback);
+            return callback;
+        }
+
+        @android.annotation.SuppressLint("NewApi")
+        static void unregister(View view, Object token) {
+            if (!(token instanceof android.window.OnBackInvokedCallback)) return;
+            android.window.OnBackInvokedDispatcher dispatcher = view.findOnBackInvokedDispatcher();
+            if (dispatcher != null) {
+                dispatcher.unregisterOnBackInvokedCallback((android.window.OnBackInvokedCallback) token);
+            }
+        }
+    }
 }
