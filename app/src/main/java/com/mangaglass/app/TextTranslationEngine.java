@@ -292,22 +292,37 @@ final class TextTranslationEngine {
         }
     }
 
-    /** Balances batches by both segment count and character weight so concurrent workers finish together. */
     static List<Map<Integer, OcrRegion>> splitBatches(Map<Integer, OcrRegion> regions, int maxPerBatch) {
         int total = regions.size();
-        int batchCount = Math.max(2, (total + maxPerBatch - 1) / maxPerBatch);
-        if (total <= 1) batchCount = 1;
-        batchCount = Math.min(batchCount, Math.max(1, total));
-        // Cap batch count so we don't spawn tiny 1-item batches unnecessarily; keep <= MAX_CONCURRENT_BATCHES * 2.
+        if (total <= 1) {
+            List<Map<Integer, OcrRegion>> single = new ArrayList<>(1);
+            if (total == 1) single.add(new LinkedHashMap<>(regions));
+            return single;
+        }
+        int totalChars = 0;
+        for (OcrRegion r : regions.values()) {
+            totalChars += r.text == null ? 0 : r.text.length();
+        }
+        int effectiveMax = maxPerBatch;
+        if (total > 32) {
+            int avgChars = Math.max(1, totalChars / total);
+            effectiveMax = Math.max(maxPerBatch, Math.min(24, 600 / avgChars));
+        }
+        int batchCount = Math.max(2, (total + effectiveMax - 1) / effectiveMax);
+        batchCount = Math.min(batchCount, total);
         int perBatch = (total + batchCount - 1) / batchCount;
         List<Map<Integer, OcrRegion>> batches = new ArrayList<>(batchCount);
         Map<Integer, OcrRegion> current = new LinkedHashMap<>();
+        int currentChars = 0;
         for (Map.Entry<Integer, OcrRegion> entry : regions.entrySet()) {
-            current.put(entry.getKey(), entry.getValue());
-            if (current.size() >= perBatch) {
+            int len = entry.getValue().text == null ? 0 : entry.getValue().text.length();
+            if (!current.isEmpty() && (current.size() >= perBatch || (total > 32 && currentChars + len > 900))) {
                 batches.add(current);
                 current = new LinkedHashMap<>();
+                currentChars = 0;
             }
+            current.put(entry.getKey(), entry.getValue());
+            currentChars += len;
         }
         if (!current.isEmpty()) batches.add(current);
         return batches;

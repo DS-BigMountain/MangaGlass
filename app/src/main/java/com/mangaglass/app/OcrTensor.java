@@ -1,10 +1,5 @@
 package com.mangaglass.app;
 
-/**
- * Fast bilinear sampling matching PaddleOCR preprocessing: detection applies ImageNet RGB
- * mean/std normalization, recognition maps to [-1, 1]. Supports direct-into-buffer batch writing
- * and hoists row/column coordinate math for horizontal crops and full-frame detection.
- */
 final class OcrTensor {
     private static final float DET_SCALE_R = 1f / (255f * .229f);
     private static final float DET_SCALE_G = 1f / (255f * .224f);
@@ -17,7 +12,6 @@ final class OcrTensor {
 
     private OcrTensor() {}
 
-    /** Sample the full image into a detection tensor of outWidth by outHeight. */
     static float[] detection(int[] argb, int width, int height, int outWidth, int outHeight) {
         float[] out = new float[3 * outWidth * outHeight];
         sampleInto(out, 0, argb, width, height, new int[]{0, 0, width, height}, outWidth, outHeight,
@@ -25,7 +19,6 @@ final class OcrTensor {
         return out;
     }
 
-    /** Sample a single crop into a new recognition tensor [1, 3, outHeight, outWidth]. */
     static float[] recognition(int[] argb, int width, int height, int[] crop, int outWidth, int outHeight,
                                int contentWidth, boolean rotate180, boolean vertical, boolean quarter,
                                int blocks, boolean turnLeft) {
@@ -35,7 +28,6 @@ final class OcrTensor {
         return out;
     }
 
-    /** Sample one recognition crop directly into a batch tensor slice at {@code offset}. */
     static void recognitionInto(float[] out, int offset, int[] argb, int width, int height, int[] crop,
                                 int outWidth, int outHeight, int contentWidth, boolean rotate180,
                                 boolean vertical, boolean quarter, int blocks, boolean turnLeft) {
@@ -63,9 +55,9 @@ final class OcrTensor {
         float bG = detection ? DET_BIAS_G : REC_BIAS;
         float bB = detection ? DET_BIAS_B : REC_BIAS;
 
-        // Fast path: standard horizontal detection or recognition (separable X/Y coordinate tables).
+        int maxX = right - 1, maxY = bottom - 1;
+
         if (!turnLeft && !quarter && !vertical) {
-            int maxX = right - 1, maxY = bottom - 1;
             int[] x0Arr = new int[columns];
             int[] x1Arr = new int[columns];
             float[] fxArr = new float[columns];
@@ -108,10 +100,92 @@ final class OcrTensor {
             return;
         }
 
+        if (turnLeft && !rotate180) {
+            int[] row0Arr = new int[columns];
+            int[] row1Arr = new int[columns];
+            float[] fyArr = new float[columns];
+            float scaleAlong = cropHeight / (float) columns;
+            float scaleAcross = cropWidth / (float) outHeight;
+            for (int x = 0; x < columns; x++) {
+                float py = topClamp(top + (x + .5f) * scaleAlong - .5f, top, maxY);
+                int y0 = (int) py;
+                int y1 = Math.min(y0 + 1, maxY);
+                row0Arr[x] = y0 * width;
+                row1Arr[x] = y1 * width;
+                fyArr[x] = py - y0;
+            }
+            for (int y = 0; y < outHeight; y++) {
+                float px = topClamp(maxX - (y + .5f) * scaleAcross, left, maxX);
+                int x0 = (int) px;
+                int x1 = Math.min(x0 + 1, maxX);
+                float fx = px - x0, invFx = 1f - fx;
+                int dstRow = y * outWidth;
+                for (int x = 0; x < columns; x++) {
+                    int row0 = row0Arr[x], row1 = row1Arr[x];
+                    float fy = fyArr[x], invFy = 1f - fy;
+                    float w00 = invFx * invFy, w10 = fx * invFy, w01 = invFx * fy, w11 = fx * fy;
+                    int at00 = argb[row0 + x0], at10 = argb[row0 + x1];
+                    int at01 = argb[row1 + x0], at11 = argb[row1 + x1];
+                    float r = ((at00 >> 16) & 255) * w00 + ((at10 >> 16) & 255) * w10
+                            + ((at01 >> 16) & 255) * w01 + ((at11 >> 16) & 255) * w11;
+                    float g = ((at00 >> 8) & 255) * w00 + ((at10 >> 8) & 255) * w10
+                            + ((at01 >> 8) & 255) * w01 + ((at11 >> 8) & 255) * w11;
+                    float b = (at00 & 255) * w00 + (at10 & 255) * w10
+                            + (at01 & 255) * w01 + (at11 & 255) * w11;
+                    int idx = dstRow + x;
+                    out[rBase + idx] = r * sR + bR;
+                    out[gBase + idx] = g * sG + bG;
+                    out[bBase + idx] = b * sB + bB;
+                }
+            }
+            return;
+        }
+
+        if (quarter && !turnLeft && !vertical && !rotate180) {
+            int[] row0Arr = new int[columns];
+            int[] row1Arr = new int[columns];
+            float[] fyArr = new float[columns];
+            float scaleAlong = cropHeight / (float) columns;
+            float scaleAcross = cropWidth / (float) outHeight;
+            for (int x = 0; x < columns; x++) {
+                float along = (x + .5f) * scaleAlong - .5f;
+                float py = topClamp(maxY - along, top, maxY);
+                int y0 = (int) py;
+                int y1 = Math.min(y0 + 1, maxY);
+                row0Arr[x] = y0 * width;
+                row1Arr[x] = y1 * width;
+                fyArr[x] = py - y0;
+            }
+            for (int y = 0; y < outHeight; y++) {
+                float px = topClamp(left + (y + .5f) * scaleAcross - .5f, left, maxX);
+                int x0 = (int) px;
+                int x1 = Math.min(x0 + 1, maxX);
+                float fx = px - x0, invFx = 1f - fx;
+                int dstRow = y * outWidth;
+                for (int x = 0; x < columns; x++) {
+                    int row0 = row0Arr[x], row1 = row1Arr[x];
+                    float fy = fyArr[x], invFy = 1f - fy;
+                    float w00 = invFx * invFy, w10 = fx * invFy, w01 = invFx * fy, w11 = fx * fy;
+                    int at00 = argb[row0 + x0], at10 = argb[row0 + x1];
+                    int at01 = argb[row1 + x0], at11 = argb[row1 + x1];
+                    float r = ((at00 >> 16) & 255) * w00 + ((at10 >> 16) & 255) * w10
+                            + ((at01 >> 16) & 255) * w01 + ((at11 >> 16) & 255) * w11;
+                    float g = ((at00 >> 8) & 255) * w00 + ((at10 >> 8) & 255) * w10
+                            + ((at01 >> 8) & 255) * w01 + ((at11 >> 8) & 255) * w11;
+                    float b = (at00 & 255) * w00 + (at10 & 255) * w10
+                            + (at01 & 255) * w01 + (at11 & 255) * w11;
+                    int idx = dstRow + x;
+                    out[rBase + idx] = r * sR + bR;
+                    out[gBase + idx] = g * sG + bG;
+                    out[bBase + idx] = b * sB + bB;
+                }
+            }
+            return;
+        }
+
         int chars = vertical ? Math.max(1, blocks > 0 ? blocks : (int) Math.round((double) cropHeight / cropWidth)) : 1;
         double charSpan = (double) cropHeight / chars;
         double unitSpan = (double) columns / chars;
-        int maxX = right - 1, maxY = bottom - 1;
         for (int y = 0; y < outHeight; y++) {
             int dstRow = y * outWidth;
             for (int x = 0; x < columns; x++) {

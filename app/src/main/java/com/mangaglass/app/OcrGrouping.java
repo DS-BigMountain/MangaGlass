@@ -4,15 +4,10 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
 
-/**
- * Groups recognized lines into translation passages, following the page shape the detector measured.
- * Tight glyph bounds recover the text band on flat or smoothly varying backgrounds, same-baseline
- * fragments join with appearance and separator checks, horizontal pages respect paragraph/list/color
- * boundaries, and vertical manga pages read columns right to left and join strips of one balloon.
- * Pure Java types keep the whole pass under JVM tests.
- */
 final class OcrGrouping {
     interface Pixels { int at(int x, int y); }
     private static final String PASSAGE_MARKERS = "◆◇●○◎■□▲△▼▽※【";
@@ -20,6 +15,23 @@ final class OcrGrouping {
     private static final String[] SENTENCE_CLOSERS = {
             "。", "！", "？", "：", "”", "」", "』", "؟", "؛", "۔", "।", "॥"
     };
+
+    static final class Scratch {
+        final int[] bins = new int[4096];
+        final int[] touched = new int[4096];
+        final int[] ring = new int[4096];
+        final int[] ringTouched = new int[4096];
+        final int[] fgCount = new int[4096];
+        final int[] fgTouched = new int[4096];
+        final int[] fgR = new int[4096];
+        final int[] fgG = new int[4096];
+        final int[] fgB = new int[4096];
+        final int[] bgCounts = new int[4096];
+        final int[] bgTouched = new int[4096];
+        final int[] bgSumR = new int[4096];
+        final int[] bgSumG = new int[4096];
+        final int[] bgSumB = new int[4096];
+    }
 
     static final class LineAppearance {
         boolean hasInk;
@@ -34,11 +46,11 @@ final class OcrGrouping {
 
     private OcrGrouping() {}
 
-    /**
-     * Recover the vertical glyph band of a detector rectangle on flat or smoothly varying
-     * backgrounds; the detector keeps the horizontal extent.
-     */
     static int[] tighten(int[] rect, Pixels pixels, int width, int height) {
+        return tighten(rect, pixels, width, height, new Scratch());
+    }
+
+    static int[] tighten(int[] rect, Pixels pixels, int width, int height, Scratch scratch) {
         int[] source = clip(rect, width, height);
         if (!OcrRegion.valid(source) || pixels == null) return source;
         int boxW = source[2] - source[0];
@@ -46,26 +58,40 @@ final class OcrGrouping {
         int chunkW = boxW > 128 ? 96 : boxW;
         int chunks = Math.max(1, (boxW + chunkW - 1) / chunkW);
         int[] chunkR = new int[chunks], chunkG = new int[chunks], chunkB = new int[chunks];
-        int[] colors = new int[4096];
-        int[] ring = new int[4096];
+        int[] colors = scratch.bins;
+        int[] touched = scratch.touched;
+        int[] ring = scratch.ring;
+        int[] ringTouched = scratch.ringTouched;
         for (int c = 0; c < chunks; c++) {
             int x0 = source[0] + c * chunkW;
             int x1 = Math.min(source[2], x0 + chunkW);
-            Arrays.fill(colors, 0);
+            int touchedCount = 0;
             int count = 0;
             for (int y = source[1]; y < source[3]; y++) {
                 for (int x = x0; x < x1; x++) {
-                    colors[bin12(pixels.at(x, y))]++;
+                    int k = bin12(pixels.at(x, y));
+                    if (colors[k] == 0) touched[touchedCount++] = k;
+                    colors[k]++;
                     count++;
                 }
             }
+            int mode = 0;
+            int modeCount = -1;
+            for (int i = 0; i < touchedCount; i++) {
+                int k = touched[i];
+                int cnt = colors[k];
+                if (cnt > modeCount || (cnt == modeCount && k < mode)) {
+                    modeCount = cnt;
+                    mode = k;
+                }
+                colors[k] = 0;
+            }
             if (count == 0) return source;
-            int mode = maxBin(colors);
             int r = ((mode >> 8) & 15) * 16 + 8;
             int g = ((mode >> 4) & 15) * 16 + 8;
             int b = (mode & 15) * 16 + 8;
-            if (colors[mode] < count * .45) {
-                Arrays.fill(ring, 0);
+            if (modeCount < count * .45) {
+                int ringTouchedCount = 0;
                 int ringCount = 0;
                 int rx0 = Math.max(0, x0 - 2), rx1 = Math.min(width, x1 + 2);
                 int ry0 = Math.max(0, source[1] - 2), ry1 = Math.min(height, source[3] + 2);
@@ -75,17 +101,27 @@ final class OcrGrouping {
                             x = x1 - 1;
                             continue;
                         }
-                        ring[bin12(pixels.at(x, y))]++;
+                        int k = bin12(pixels.at(x, y));
+                        if (ring[k] == 0) ringTouched[ringTouchedCount++] = k;
+                        ring[k]++;
                         ringCount++;
                     }
                 }
-                if (ringCount >= 8) {
-                    int ringMode = maxBin(ring);
-                    if (ring[ringMode] >= ringCount * .45) {
-                        r = ((ringMode >> 8) & 15) * 16 + 8;
-                        g = ((ringMode >> 4) & 15) * 16 + 8;
-                        b = (ringMode & 15) * 16 + 8;
+                int ringMode = 0;
+                int ringModeCount = -1;
+                for (int i = 0; i < ringTouchedCount; i++) {
+                    int k = ringTouched[i];
+                    int cnt = ring[k];
+                    if (cnt > ringModeCount || (cnt == ringModeCount && k < ringMode)) {
+                        ringModeCount = cnt;
+                        ringMode = k;
                     }
+                    ring[k] = 0;
+                }
+                if (ringCount >= 8 && ringModeCount >= ringCount * .45) {
+                    r = ((ringMode >> 8) & 15) * 16 + 8;
+                    g = ((ringMode >> 4) & 15) * 16 + 8;
+                    b = (ringMode & 15) * 16 + 8;
                 }
             }
             chunkR[c] = r; chunkG[c] = g; chunkB[c] = b;
@@ -123,7 +159,6 @@ final class OcrGrouping {
             rowRight[row] = rr;
             ruleCandidate[row] = boxW >= 32 && maxRun > ruleRunLimit;
         }
-        // Only thin (<= 3px tall) solid horizontal spans are UI rules/underlines; thick bands stay valid.
         boolean[] isRule = new boolean[boxH];
         int rIdx = 0;
         while (rIdx < boxH) {
@@ -146,7 +181,6 @@ final class OcrGrouping {
             }
         }
         if (!OcrRegion.valid(ink) || ink[3] - ink[1] < 3) return source;
-        // Only the vertical extent is recovered here; horizontal extent belongs to the detector.
         ink[0] = source[0];
         ink[2] = source[2];
         float share = (ink[3] - ink[1]) / (float) boxH;
@@ -155,6 +189,10 @@ final class OcrGrouping {
     }
 
     static List<OcrRegion> group(List<OcrLine> input, Pixels pixels, int width, int height) {
+        return group(input, pixels, width, height, new Scratch());
+    }
+
+    static List<OcrRegion> group(List<OcrLine> input, Pixels pixels, int width, int height, Scratch scratch) {
         if (width <= 0 || height <= 0) return Collections.emptyList();
         List<OcrLine> lines = new ArrayList<>();
         for (OcrLine line : input) {
@@ -167,13 +205,14 @@ final class OcrGrouping {
         for (OcrLine line : lines) {
             if (!isUnreadText(line.text)) { allUnread = false; break; }
         }
-        joinFragments(lines, pixels, width, height, allUnread);
+        Map<OcrLine, LineAppearance> appCache = new IdentityHashMap<>(lines.size() * 2);
+        joinFragments(lines, pixels, width, height, allUnread, appCache, scratch);
         boolean columnPage = isColumnPage(lines);
         lines.sort(columnPage ? COLUMN_ORDER : ROW_ORDER);
-        List<OcrRegion> regions = groupParagraphs(lines, pixels, width, height, columnPage);
+        List<OcrRegion> regions = groupParagraphs(lines, pixels, width, height, columnPage, appCache, scratch);
         if (columnPage || hasMultipleVerticalStrips(regions)) {
             absorbFuriganaStrips(regions);
-            joinStrips(regions, pixels, width, height);
+            joinStrips(regions, pixels, width, height, scratch);
         }
         markVerticalRegions(regions, columnPage);
         for (int i = 0; i < regions.size(); i++) regions.get(i).id = i + 1;
@@ -186,10 +225,6 @@ final class OcrGrouping {
         return false;
     }
 
-    /**
-     * Suppresses tiny ruby/furigana vertical strips hugging the right edge of a much wider main
-     * manga column so ruby annotations never split a bubble or produce garbled stray regions.
-     */
     private static void absorbFuriganaStrips(List<OcrRegion> regions) {
         if (regions.size() < 2) return;
         boolean[] drop = new boolean[regions.size()];
@@ -218,7 +253,6 @@ final class OcrGrouping {
         }
     }
 
-    /** A page whose vertical boxes make up the majority reads right to left. */
     static boolean isColumnPage(List<OcrLine> lines) {
         int vertical = 0;
         for (OcrLine line : lines) if (line.height() > line.width()) vertical++;
@@ -240,17 +274,26 @@ final class OcrGrouping {
     };
 
     static List<OcrRegion> groupParagraphs(List<OcrLine> lines, Pixels pixels, int width, int height) {
-        return groupParagraphs(lines, pixels, width, height, isColumnPage(lines));
+        return groupParagraphs(lines, pixels, width, height, isColumnPage(lines), null, new Scratch());
     }
 
     static List<OcrRegion> groupParagraphs(List<OcrLine> lines, Pixels pixels, int width, int height,
                                            boolean columnPage) {
+        return groupParagraphs(lines, pixels, width, height, columnPage, null, new Scratch());
+    }
+
+    private static List<OcrRegion> groupParagraphs(List<OcrLine> lines, Pixels pixels, int width, int height,
+                                                   boolean columnPage, Map<OcrLine, LineAppearance> appCache,
+                                                   Scratch scratch) {
         boolean allUnread = true;
         for (OcrLine line : lines) {
             if (!isUnreadText(line.text)) { allUnread = false; break; }
         }
         List<LineAppearance> appearances = new ArrayList<>(lines.size());
-        for (OcrLine line : lines) appearances.add(measureLineAppearance(pixels, width, height, line.rect));
+        for (OcrLine line : lines) {
+            LineAppearance cached = appCache == null ? null : appCache.get(line);
+            appearances.add(cached != null ? cached : measureLineAppearance(pixels, width, height, line.rect, scratch));
+        }
         List<OcrRegion> regions = new ArrayList<>();
         List<LineAppearance> regionApps = new ArrayList<>();
         List<String> regionLastText = new ArrayList<>();
@@ -276,15 +319,12 @@ final class OcrGrouping {
                         && line.height() * 5 > line.width() * 6;
                 float maxGap;
                 if (verticalStrip) {
-                    // For vertical manga columns, glyph size is the column width (not full column length).
-                    // Restricting vertical stacking to ~0.75 * colWidth stops separate stacked bubbles from merging.
                     float charSize = Math.max(1f, Math.min(last[2] - last[0], line.width()));
                     maxGap = charSize * .75f;
                 } else if (columnPage) {
                     maxGap = h * .9f;
                 } else {
                     boolean alignedLeft = Math.abs(line.left() - last[0]) <= Math.max(10f, h * 1.15f);
-                    // Allow relaxed CSS article line-height (up to 0.92 * h) when continuing an unfinished line.
                     maxGap = (!sentenceEnded && alignedLeft) ? h * .92f : h * .55f;
                 }
                 float minRatio = columnPage ? .65f : (sentenceEnded ? .80f : .55f);
@@ -300,11 +340,8 @@ final class OcrGrouping {
                         || overlap < (centerAligned ? .50f : .65f) * Math.min(last[2] - last[0], line.width()))
                     continue;
                 if (!columnPage) {
-                    // Stacked list items (e.g. "・★5(SSR) ..." followed by "・★4(SR) ...") stay separate.
                     if (lineStartsList) continue;
-                    // Compare ink & overlapping-span background so textured/translucent game modals
-                    // keep same-color wrapped prose together while separating red/cyan notes & headings.
-                    if (!appearanceMatchesVertical(regionApps.get(rIdx), lineApp, pixels, width, height, last, line.rect))
+                    if (!appearanceMatchesVertical(regionApps.get(rIdx), lineApp, pixels, width, height, last, line.rect, scratch))
                         continue;
                     boolean rtlRegion = hasRtlScript(region.text) || hasRtlScript(line.text);
                     if (!centerAligned && (rtlRegion
@@ -340,7 +377,6 @@ final class OcrGrouping {
                         int medianIntra = intraGaps[intraGaps.length / 2];
                         if (gap > Math.max(h * .45f, medianIntra * 1.45f + 2f)) continue;
                     }
-                    // A preceding bullet/list heading does not swallow a different indented or list item.
                     if (startsListMarker(regionLastText.get(rIdx)) && sentenceEnded) continue;
                 }
                 if (region.text.length() + line.text.length() + 1 > 8192
@@ -368,8 +404,7 @@ final class OcrGrouping {
         return regions;
     }
 
-    /** One balloon wraps a sentence across strips; joining them keeps the passage readable without crossing borders. */
-    private static void joinStrips(List<OcrRegion> regions, Pixels pixels, int width, int height) {
+    private static void joinStrips(List<OcrRegion> regions, Pixels pixels, int width, int height, Scratch scratch) {
         int n = regions.size();
         if (n < 2) {
             for (OcrRegion region : regions) if (isStrip(region)) region.lineHeight = medianLineWidth(region);
@@ -383,7 +418,7 @@ final class OcrGrouping {
             parent[i] = i;
             strip[i] = isStrip(regions.get(i));
             if (strip[i]) colWidth[i] = medianLineWidth(regions.get(i));
-            apps[i] = measureLineAppearance(pixels, width, height, regions.get(i).rect);
+            apps[i] = measureLineAppearance(pixels, width, height, regions.get(i).rect, scratch);
         }
         for (int i = 0; i < n; i++) {
             if (!strip[i]) continue;
@@ -393,7 +428,7 @@ final class OcrGrouping {
                 int wJ = strip[j] ? colWidth[j] : regions.get(j).width();
                 if (hasInterveningStrip(regions, i, j)) continue;
                 if (canJoinStrips(regions.get(i), colWidth[i], regions.get(j), wJ,
-                        apps[i], apps[j], pixels, width, height)) {
+                        apps[i], apps[j], pixels, width, height, scratch)) {
                     int rootA = findRoot(parent, i), rootB = findRoot(parent, j);
                     if (rootA != rootB) parent[Math.max(rootA, rootB)] = Math.min(rootA, rootB);
                 }
@@ -439,7 +474,6 @@ final class OcrGrouping {
         return w >= stripW * .55f && w <= stripW * 1.45f && h * 2 >= w && h <= stripW * 2.5f;
     }
 
-    /** Prevents strip A from leaping over an intervening strip K to join strip B, which would interleave boxes. */
     private static boolean hasInterveningStrip(List<OcrRegion> regions, int i, int j) {
         OcrRegion a = regions.get(i), b = regions.get(j);
         OcrRegion right = (a.left() + a.right()) >= (b.left() + b.right()) ? a : b;
@@ -460,7 +494,7 @@ final class OcrGrouping {
 
     private static boolean canJoinStrips(OcrRegion a, int widthA, OcrRegion b, int widthB,
                                          LineAppearance appA, LineAppearance appB,
-                                         Pixels pixels, int width, int height) {
+                                         Pixels pixels, int width, int height, Scratch scratch) {
         int centerXA = (a.left() + a.right()) / 2, centerXB = (b.left() + b.right()) / 2;
         OcrRegion right = centerXA >= centerXB ? a : b;
         OcrRegion left = right == a ? b : a;
@@ -475,7 +509,6 @@ final class OcrGrouping {
         float centerYA = (right.top() + right.bottom()) / 2f;
         float centerYB = (left.top() + left.bottom()) / 2f;
         if (Math.abs(centerYA - centerYB) > Math.max(right.height(), left.height()) * .55f) return false;
-        // Tight adjacent manga columns on outlined/gradient panels tolerate slightly wider tone shift.
         boolean tightGap = spacing <= minCol * .55f;
         if (tightGap) {
             if (appA.hasInk && appB.hasInk) {
@@ -486,7 +519,7 @@ final class OcrGrouping {
         } else if (!appearanceMatches(appA, appB)) {
             return false;
         }
-        return !hasVerticalStripBarrier(pixels, width, height, right.rect, left.rect);
+        return !hasVerticalStripBarrier(pixels, width, height, right.rect, left.rect, scratch);
     }
 
     private static int findRoot(int[] parent, int x) {
@@ -530,21 +563,20 @@ final class OcrGrouping {
         return false;
     }
 
-    /** Detects a continuous panel border, bubble outline, or background jump between two adjacent strips. */
-    private static boolean hasVerticalStripBarrier(Pixels pixels, int width, int height, int[] rightBox, int[] leftBox) {
+    private static boolean hasVerticalStripBarrier(Pixels pixels, int width, int height,
+                                                   int[] rightBox, int[] leftBox, Scratch scratch) {
         if (pixels == null || width <= 0 || height <= 0) return false;
         int y0 = Math.max(0, Math.max(leftBox[1], rightBox[1]));
         int y1 = Math.min(height, Math.min(leftBox[3], rightBox[3]));
         int overlapH = y1 - y0;
         if (overlapH < 6) return false;
 
-        int[] bgRight = sampleBackground(pixels, rightBox, width, height);
-        int[] bgLeft = sampleBackground(pixels, leftBox, width, height);
+        int[] bgRight = sampleBackground(pixels, rightBox, width, height, scratch);
+        int[] bgLeft = sampleBackground(pixels, leftBox, width, height, scratch);
         if (Math.abs(bgRight[0] - bgLeft[0]) + Math.abs(bgRight[1] - bgLeft[1])
                 + Math.abs(bgRight[2] - bgLeft[2]) > 150) {
             return true;
         }
-        // Strictly scan the interior gap between leftBox and rightBox; never step into glyph strokes.
         int gap = rightBox[0] - leftBox[2];
         if (gap <= 3) return false;
         int x0 = Math.max(0, leftBox[2] + 1);
@@ -607,8 +639,6 @@ final class OcrGrouping {
                 if (topHits >= topLen * .60f && botHits >= botLen * .60f) return true;
             }
         }
-        // Detect hourglass / peanut-bubble pinch waist when two lobes sit farther apart than normal column spacing
-        // (> 0.65 * colW) and dark bubble-outline notches protrude into the gap from above and/or below.
         int minCol = Math.max(1, Math.min(leftBox[2] - leftBox[0], rightBox[2] - rightBox[0]));
         if (gap > minCol * .65f && span >= 12) {
             int notchDepth = Math.max(18, Math.min(80, overlapH / 2));
@@ -644,10 +674,8 @@ final class OcrGrouping {
         return false;
     }
 
-    /** Detects a vertical UI divider or column border between two horizontal neighbours. */
     private static boolean hasVerticalDivider(Pixels pixels, int width, int height, int[] leftRect, int[] rightRect) {
         if (pixels == null || width <= 2 || height <= 2) return false;
-        // Touching boxes have no room for a UI divider; never step into glyph stems.
         if (rightRect[0] - leftRect[2] < 3) return false;
         int top = Math.max(0, Math.max(leftRect[1], rightRect[1]) - 2);
         int bottom = Math.min(height, Math.min(leftRect[3], rightRect[3]) + 2);
@@ -690,32 +718,51 @@ final class OcrGrouping {
         return false;
     }
 
-    private static int[] sampleBackground(Pixels pixels, int[] box, int width, int height) {
+    private static int[] sampleBackground(Pixels pixels, int[] box, int width, int height, Scratch scratch) {
         int x0 = Math.max(0, box[0]), y0 = Math.max(0, box[1]);
         int x1 = Math.min(width, box[2]), y1 = Math.min(height, box[3]);
         if (x1 <= x0 || y1 <= y0) return new int[]{255, 255, 255};
-        int[] counts = new int[4096];
-        int[] sumR = new int[4096], sumG = new int[4096], sumB = new int[4096];
+        int[] counts = scratch.bgCounts;
+        int[] touched = scratch.bgTouched;
+        int[] sumR = scratch.bgSumR, sumG = scratch.bgSumG, sumB = scratch.bgSumB;
         int stepX = Math.max(1, (x1 - x0) / 16), stepY = Math.max(1, (y1 - y0) / 16);
-        int winner = 0;
+        int touchedCount = 0;
         for (int y = y0; y < y1; y += stepY) {
             for (int x = x0; x < x1; x += stepX) {
                 int c = pixels.at(x, y);
                 int r = (c >> 16) & 255, g = (c >> 8) & 255, b = c & 255;
                 int key = ((r >> 4) << 8) | ((g >> 4) << 4) | (b >> 4);
+                if (counts[key] == 0) touched[touchedCount++] = key;
+                counts[key]++;
                 sumR[key] += r; sumG[key] += g; sumB[key] += b;
-                if (++counts[key] > counts[winner]) winner = key;
             }
         }
-        int n = Math.max(1, counts[winner]);
-        return new int[]{sumR[winner] / n, sumG[winner] / n, sumB[winner] / n};
+        int winner = 0;
+        int winCount = -1;
+        int wr = 255, wg = 255, wb = 255;
+        for (int i = 0; i < touchedCount; i++) {
+            int k = touched[i];
+            int cnt = counts[k];
+            if (cnt > winCount || (cnt == winCount && k < winner)) {
+                winCount = cnt;
+                winner = k;
+                wr = sumR[k] / cnt;
+                wg = sumG[k] / cnt;
+                wb = sumB[k] / cnt;
+            }
+            counts[k] = 0;
+            sumR[k] = 0;
+            sumG[k] = 0;
+            sumB[k] = 0;
+        }
+        return new int[]{wr, wg, wb};
     }
 
-    /**
-     * Measures dominant background and ink color using 96px horizontal tiles so wide lines on
-     * textured or translucent game backgrounds still measure accurate ink colors (e.g. white vs red).
-     */
     static LineAppearance measureLineAppearance(Pixels pixels, int width, int height, int[] rect) {
+        return measureLineAppearance(pixels, width, height, rect, new Scratch());
+    }
+
+    static LineAppearance measureLineAppearance(Pixels pixels, int width, int height, int[] rect, Scratch scratch) {
         LineAppearance result = new LineAppearance();
         if (pixels == null || !OcrRegion.valid(rect)) return result;
         int x0 = Math.max(0, rect[0]), y0 = Math.max(0, rect[1]);
@@ -725,35 +772,59 @@ final class OcrGrouping {
         int tileW = bw > 140 ? 96 : bw;
         int numTiles = Math.max(1, (bw + tileW - 1) / tileW);
         int stepX = Math.max(1, bw / 160);
-        int[] bins = new int[4096];
+        int[] bins = scratch.bins;
+        int[] touched = scratch.touched;
         long bgSumR = 0, bgSumG = 0, bgSumB = 0, bgCount = 0;
         long totalSampled = 0;
         int[] tileBgR = new int[numTiles], tileBgG = new int[numTiles], tileBgB = new int[numTiles];
         for (int t = 0; t < numTiles; t++) {
             int tx0 = x0 + t * tileW;
             int tx1 = Math.min(x1, tx0 + tileW);
-            Arrays.fill(bins, 0);
+            int touchedCount = 0;
             int sampled = 0;
             for (int y = y0; y < y1; y++) {
                 for (int x = tx0; x < tx1; x += stepX) {
-                    bins[bin12(pixels.at(x, y))]++;
+                    int k = bin12(pixels.at(x, y));
+                    if (bins[k] == 0) touched[touchedCount++] = k;
+                    bins[k]++;
                     sampled++;
                 }
             }
             if (sampled == 0) continue;
             totalSampled += sampled;
-            int mode = maxBin(bins);
-            if (bins[mode] < sampled * .45) {
+            int mode = 0, modeCount = -1;
+            for (int i = 0; i < touchedCount; i++) {
+                int k = touched[i];
+                int cnt = bins[k];
+                if (cnt > modeCount || (cnt == modeCount && k < mode)) {
+                    modeCount = cnt;
+                    mode = k;
+                }
+            }
+            if (modeCount < sampled * .45) {
                 int rx0 = Math.max(0, tx0 - 2), ry0 = Math.max(0, y0 - 2);
                 int rx1 = Math.min(width, tx1 + 2), ry1 = Math.min(height, y1 + 2);
                 for (int y = ry0; y < ry1; y++) {
                     for (int x = rx0; x < rx1; x += stepX) {
                         if (x >= tx0 && x < tx1 && y >= y0 && y < y1) continue;
-                        bins[bin12(pixels.at(x, y))] += 2;
+                        int k = bin12(pixels.at(x, y));
+                        if (bins[k] == 0) touched[touchedCount++] = k;
+                        bins[k] += 2;
                     }
                 }
-                mode = maxBin(bins);
+                mode = 0;
+                modeCount = -1;
+                for (int i = 0; i < touchedCount; i++) {
+                    int k = touched[i];
+                    int cnt = bins[k];
+                    if (cnt > modeCount || (cnt == modeCount && k < mode)) {
+                        modeCount = cnt;
+                        mode = k;
+                    }
+                }
             }
+            for (int i = 0; i < touchedCount; i++) bins[touched[i]] = 0;
+
             int br = ((mode >> 8) & 15) * 16 + 8;
             int bg = ((mode >> 4) & 15) * 16 + 8;
             int bb = (mode & 15) * 16 + 8;
@@ -781,11 +852,11 @@ final class OcrGrouping {
         int avgBgR = (int) (bgSumR / bgCount);
         int avgBgG = (int) (bgSumG / bgCount);
         int avgBgB = (int) (bgSumB / bgCount);
-        // Pick the highest-contrast dominant ink color and also blend in overall foreground mean
-        // so glowing game text (white core + red/cyan halo) preserves its true chromatic tint.
-        int[] fgCount = new int[4096];
-        long[] fgR = new long[4096], fgG = new long[4096], fgB = new long[4096];
-        long allFgR = 0, allFgG = 0, allFgB = 0;
+
+        int[] fgCount = scratch.fgCount;
+        int[] fgTouched = scratch.fgTouched;
+        int[] fgR = scratch.fgR, fgG = scratch.fgG, fgB = scratch.fgB;
+        int fgTouchedCount = 0;
         long inkTotal = 0;
         for (int y = y0; y < y1; y++) {
             for (int x = x0; x < x1; x += stepX) {
@@ -795,37 +866,56 @@ final class OcrGrouping {
                 int dist = Math.abs(r - tileBgR[t]) + Math.abs(g - tileBgG[t]) + Math.abs(b - tileBgB[t]);
                 if (dist >= 54) {
                     int k = bin12(c);
+                    if (fgCount[k] == 0) fgTouched[fgTouchedCount++] = k;
                     fgCount[k]++;
                     fgR[k] += r; fgG[k] += g; fgB[k] += b;
-                    allFgR += r; allFgG += g; allFgB += b;
                     inkTotal++;
                 }
             }
         }
-        if (inkTotal < 4 || inkTotal > totalSampled * .88) return result;
-        double maxDist = 0;
-        for (int i = 0; i < 4096; i++) {
-            if (fgCount[i] < 2) continue;
-            double d = Math.abs(fgR[i] / (double) fgCount[i] - avgBgR)
-                    + Math.abs(fgG[i] / (double) fgCount[i] - avgBgG)
-                    + Math.abs(fgB[i] / (double) fgCount[i] - avgBgB);
-            if (d > maxDist) maxDist = d;
-        }
-        double bestWeight = 0;
         int selected = -1;
-        for (int i = 0; i < 4096; i++) {
-            if (fgCount[i] < 2) continue;
-            double d = Math.abs(fgR[i] / (double) fgCount[i] - avgBgR)
-                    + Math.abs(fgG[i] / (double) fgCount[i] - avgBgG)
-                    + Math.abs(fgB[i] / (double) fgCount[i] - avgBgB);
-            if (d < maxDist * .55) continue;
-            double w = fgCount[i] * d * d;
-            if (w > bestWeight) { bestWeight = w; selected = i; }
+        int peakR = 0, peakG = 0, peakB = 0;
+        if (inkTotal >= 4 && inkTotal <= totalSampled * .88) {
+            double maxDist = 0;
+            for (int i = 0; i < fgTouchedCount; i++) {
+                int k = fgTouched[i];
+                int cnt = fgCount[k];
+                if (cnt < 2) continue;
+                double d = Math.abs(fgR[k] / (double) cnt - avgBgR)
+                        + Math.abs(fgG[k] / (double) cnt - avgBgG)
+                        + Math.abs(fgB[k] / (double) cnt - avgBgB);
+                if (d > maxDist) maxDist = d;
+            }
+            double bestWeight = 0;
+            for (int i = 0; i < fgTouchedCount; i++) {
+                int k = fgTouched[i];
+                int cnt = fgCount[k];
+                if (cnt < 2) continue;
+                double d = Math.abs(fgR[k] / (double) cnt - avgBgR)
+                        + Math.abs(fgG[k] / (double) cnt - avgBgG)
+                        + Math.abs(fgB[k] / (double) cnt - avgBgB);
+                if (d < maxDist * .55) continue;
+                double w = cnt * d * d;
+                if (w > bestWeight || (w == bestWeight && (selected < 0 || k < selected))) {
+                    bestWeight = w;
+                    selected = k;
+                }
+            }
+            if (selected >= 0) {
+                int cnt = fgCount[selected];
+                peakR = fgR[selected] / cnt;
+                peakG = fgG[selected] / cnt;
+                peakB = fgB[selected] / cnt;
+            }
+        }
+        for (int i = 0; i < fgTouchedCount; i++) {
+            int k = fgTouched[i];
+            fgCount[k] = 0;
+            fgR[k] = 0;
+            fgG[k] = 0;
+            fgB[k] = 0;
         }
         if (selected < 0) return result;
-        int peakR = (int) (fgR[selected] / fgCount[selected]);
-        int peakG = (int) (fgG[selected] / fgCount[selected]);
-        int peakB = (int) (fgB[selected] / fgCount[selected]);
         result.hasInk = true;
         result.bgR = avgBgR; result.bgG = avgBgG; result.bgB = avgBgB;
         result.inkR = peakR; result.inkG = peakG; result.inkB = peakB;
@@ -842,19 +932,14 @@ final class OcrGrouping {
     private static boolean inkMatches(LineAppearance a, LineAppearance b) {
         int inkDiff = Math.abs(a.inkR - b.inkR) + Math.abs(a.inkG - b.inkG) + Math.abs(a.inkB - b.inkB);
         if (inkDiff > 72) return false;
-        // Distinctly chromatic text (e.g. red warning / cyan heading) must never merge with neutral text.
         int chromaA = a.inkChroma(), chromaB = b.inkChroma();
         if ((chromaA >= 42 && chromaB <= 22) || (chromaB >= 42 && chromaA <= 22)) return false;
         return true;
     }
 
-    /**
-     * Vertical paragraph appearance check: compares ink colors strictly, and compares background over
-     * the shared horizontal overlap so a long line over a textured modal still merges with its short
-     * wrapped tail while separating genuinely different panels/bars.
-     */
     private static boolean appearanceMatchesVertical(LineAppearance a, LineAppearance b, Pixels pixels,
-                                                     int width, int height, int[] rectA, int[] rectB) {
+                                                     int width, int height, int[] rectA, int[] rectB,
+                                                     Scratch scratch) {
         if (!a.hasInk || !b.hasInk) return true;
         if (!inkMatches(a, b)) return false;
         int bgDiff = Math.abs(a.bgR - b.bgR) + Math.abs(a.bgG - b.bgG) + Math.abs(a.bgB - b.bgB);
@@ -863,8 +948,8 @@ final class OcrGrouping {
         int ovL = Math.max(rectA[0], rectB[0]);
         int ovR = Math.min(rectA[2], rectB[2]);
         if (ovR - ovL < 16) return false;
-        int[] subA = sampleBackground(pixels, new int[]{ovL, rectA[1], ovR, rectA[3]}, width, height);
-        int[] subB = sampleBackground(pixels, new int[]{ovL, rectB[1], ovR, rectB[3]}, width, height);
+        int[] subA = sampleBackground(pixels, new int[]{ovL, rectA[1], ovR, rectA[3]}, width, height, scratch);
+        int[] subB = sampleBackground(pixels, new int[]{ovL, rectB[1], ovR, rectB[3]}, width, height, scratch);
         int localBgDiff = Math.abs(subA[0] - subB[0]) + Math.abs(subA[1] - subB[1]) + Math.abs(subA[2] - subB[2]);
         return localBgDiff <= 48;
     }
@@ -919,22 +1004,38 @@ final class OcrGrouping {
         }
     }
 
-    private static void joinFragments(List<OcrLine> lines, Pixels pixels, int width, int height, boolean allUnread) {
+    private static void joinFragments(List<OcrLine> lines, Pixels pixels, int width, int height,
+                                      boolean allUnread, Map<OcrLine, LineAppearance> appCache, Scratch scratch) {
         for (int i = 0; i < lines.size(); i++) {
             for (int j = i + 1; j < lines.size(); ) {
-                int[] a = lines.get(i).rect, b = lines.get(j).rect;
-                boolean unreadA = isUnreadText(lines.get(i).text);
-                boolean unreadB = isUnreadText(lines.get(j).text);
+                OcrLine lineI = lines.get(i), lineJ = lines.get(j);
+                int[] a = lineI.rect, b = lineJ.rect;
+                boolean unreadA = isUnreadText(lineI.text);
+                boolean unreadB = isUnreadText(lineJ.text);
                 if (!allUnread && (unreadA || unreadB)) { j++; continue; }
-                // A vertical column is its own reading unit; same-column rows join in the pass below.
                 if ((a[3] - a[1]) > (a[2] - a[0]) * 3 / 2 || (b[3] - b[1]) > (b[2] - b[0]) * 3 / 2) { j++; continue; }
                 int hA = a[3] - a[1], hB = b[3] - b[1];
                 int lineHeight = Math.min(hA, hB);
                 if (Math.max(hA, hB) > Math.round(lineHeight * 1.32f)) { j++; continue; }
                 int centreA = (a[1] + a[3]) / 2, centreB = (b[1] + b[3]) / 2;
                 if (Math.abs(centreA - centreB) > Math.max(3, lineHeight / 3)) { j++; continue; }
-                LineAppearance appA = measureLineAppearance(pixels, width, height, a);
-                LineAppearance appB = measureLineAppearance(pixels, width, height, b);
+                int[] overlap = OcrRegion.intersect(a, b);
+                boolean geomTouching = OcrRegion.valid(overlap) && (overlap[3] - overlap[1]) >= .75f * lineHeight
+                        && (overlap[2] - overlap[0]) < .5f * Math.min(a[2] - a[0], b[2] - b[0]);
+                int gap = Math.max(a[0], b[0]) - Math.min(a[2], b[2]);
+                boolean geomAdjacent = gap <= Math.max(6, Math.round(lineHeight * .85f))
+                        && gap >= -Math.max(4, lineHeight / 4);
+                if (!geomTouching && !geomAdjacent) { j++; continue; }
+                LineAppearance appA = appCache.get(lineI);
+                if (appA == null) {
+                    appA = measureLineAppearance(pixels, width, height, a, scratch);
+                    appCache.put(lineI, appA);
+                }
+                LineAppearance appB = appCache.get(lineJ);
+                if (appB == null) {
+                    appB = measureLineAppearance(pixels, width, height, b, scratch);
+                    appCache.put(lineJ, appB);
+                }
                 if (!appearanceMatches(appA, appB)) { j++; continue; }
                 int[] leftRect = a[0] <= b[0] ? a : b;
                 int[] rightRect = a[0] <= b[0] ? b : a;
@@ -943,20 +1044,14 @@ final class OcrGrouping {
                 int[] spanB = horizontalInkSpan(pixels, b, appB);
                 int inkGap = Math.max(spanA[0], spanB[0]) - Math.min(spanA[1], spanB[1]);
                 int maxInkGap = Math.max(10, Math.round(lineHeight * 1.45f));
-                int[] overlap = OcrRegion.intersect(a, b);
-                boolean touching = OcrRegion.valid(overlap) && (overlap[3] - overlap[1]) >= .75f * lineHeight
-                        && (overlap[2] - overlap[0]) < .5f * Math.min(a[2] - a[0], b[2] - b[0])
-                        && inkGap <= maxInkGap;
-                int gap = Math.max(a[0], b[0]) - Math.min(a[2], b[2]);
-                boolean adjacent = gap <= Math.max(6, Math.round(lineHeight * .85f))
-                        && gap >= -Math.max(4, lineHeight / 4) && inkGap <= maxInkGap;
-                if (touching || adjacent) {
-                    OcrLine keep = lines.get(i), join = lines.get(j);
-                    boolean rtl = hasRtlScript(keep.text) || hasRtlScript(join.text);
-                    keep.text = (rtl ? a[0] > b[0] : a[0] < b[0])
-                            ? keep.text + " " + join.text : join.text + " " + keep.text;
-                    keep.confidence = Math.min(keep.confidence, join.confidence);
-                    keep.rect = OcrRegion.union(a, b);
+                if (inkGap <= maxInkGap) {
+                    boolean rtl = hasRtlScript(lineI.text) || hasRtlScript(lineJ.text);
+                    lineI.text = (rtl ? a[0] > b[0] : a[0] < b[0])
+                            ? lineI.text + " " + lineJ.text : lineJ.text + " " + lineI.text;
+                    lineI.confidence = Math.min(lineI.confidence, lineJ.confidence);
+                    lineI.rect = OcrRegion.union(a, b);
+                    appCache.remove(lineI);
+                    appCache.remove(lineJ);
                     lines.remove(j);
                 } else j++;
             }
@@ -1079,19 +1174,12 @@ final class OcrGrouping {
         return (((color >> 20) & 15) << 8) | (((color >> 12) & 15) << 4) | ((color >> 4) & 15);
     }
 
-    private static int maxBin(int[] bins) {
-        int mode = 0;
-        for (int i = 1; i < bins.length; i++) if (bins[i] > bins[mode]) mode = i;
-        return mode;
-    }
-
     private static int[] clip(int[] rect, int width, int height) {
         int[] out = {Math.max(0, rect[0]), Math.max(0, rect[1]),
                 Math.min(width, rect[2]), Math.min(height, rect[3])};
         return OcrRegion.valid(out) ? out : new int[]{0, 0, 0, 0};
     }
 
-    /** How many units of a recognized line the layout should attribute to one glyph row. */
     static float coverage(String text, int width, int height) {
         if (width <= 0 || height <= 0) return 0f;
         double units = 0;

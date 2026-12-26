@@ -14,17 +14,13 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
 
-/**
- * Lazy, persistent ONNX Runtime sessions for the bundled detector, orientation classifier,
- * language recognizers and the manga engine. Keeping loaded language recognizers resident avoids
- * repeated 200-500ms disk reload thrashing during AUTO-mode probing.
- */
 final class OcrRuntime {
     static final class Graph {
         final OrtSession session;
         final String inputName;
         final long[] inputShape;
         final String[] alphabet;
+        volatile int probabilityOutput;
 
         Graph(OrtSession session, String inputName, long[] inputShape, String[] alphabet) {
             this.session = session;
@@ -54,8 +50,8 @@ final class OcrRuntime {
         options.setInterOpNumThreads(1);
         options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT);
         try {
-            // Avoid busy-spinning on mobile big.LITTLE SoCs so UI and network I/O stay responsive.
-            options.addConfigEntry("session.intra_op.allow_spinning", "0");
+            options.addConfigEntry("session.intra_op.allow_spinning", "1");
+            options.addConfigEntry("session.force_spinning_stop", "1");
         } catch (OrtException ignored) { }
         directory = OcrModels.prepare(context, progress);
     }
@@ -100,7 +96,6 @@ final class OcrRuntime {
         return mangaRecognizer;
     }
 
-    /** Preload the detector and primary recognizer so the first capture incurs no cold-start delay. */
     void warmUp(String language) {
         try {
             detector();
@@ -110,10 +105,14 @@ final class OcrRuntime {
         } catch (Exception ignored) { }
     }
 
-    /** Run one graph (batch size 1 or N) and return flattened output tensor values with declared shape. */
     float[] run(OrtSession session, String inputName, float[] data, long[] shape, long[][] outputShape)
             throws OrtException {
-        try (OnnxTensor input = OnnxTensor.createTensor(environment, FloatBuffer.wrap(data), shape);
+        return run(session, inputName, data, data.length, shape, outputShape);
+    }
+
+    float[] run(OrtSession session, String inputName, float[] data, int length, long[] shape, long[][] outputShape)
+            throws OrtException {
+        try (OnnxTensor input = OnnxTensor.createTensor(environment, FloatBuffer.wrap(data, 0, length), shape);
              OrtSession.Result result = session.run(Collections.singletonMap(inputName, input))) {
             OnnxTensor output = (OnnxTensor) result.get(0);
             outputShape[0] = ((TensorInfo) output.getInfo()).getShape();
@@ -121,6 +120,41 @@ final class OcrRuntime {
             float[] values = new float[buffer.remaining()];
             buffer.get(values);
             return values;
+        }
+    }
+
+    CtcDecoder.Result[] runCtc(Graph model, float[] data, int length, long[] shape) throws OrtException {
+        int batchSize = (int) shape[0];
+        try (OnnxTensor input = OnnxTensor.createTensor(environment, FloatBuffer.wrap(data, 0, length), shape);
+             OrtSession.Result result = model.session.run(Collections.singletonMap(model.inputName, input))) {
+            OnnxTensor output = (OnnxTensor) result.get(0);
+            long[] outShape = ((TensorInfo) output.getInfo()).getShape();
+            if (outShape.length < 3) throw new IllegalArgumentException("识别模型输出无效");
+            int steps = (int) outShape[1];
+            int classes = (int) outShape[2];
+            if (steps < 1 || classes != model.alphabet.length) {
+                throw new IllegalArgumentException("识别字典与模型不匹配");
+            }
+            FloatBuffer buffer = output.getFloatBuffer();
+            int startPos = buffer.position();
+            long required = (long) batchSize * steps * classes;
+            if (buffer.remaining() < required) throw new IllegalArgumentException("识别模型输出无效");
+            float[] rowBuf = new float[classes];
+            int probState = model.probabilityOutput;
+            if (probState == 0) {
+                buffer.position(startPos);
+                buffer.get(rowBuf, 0, classes);
+                probState = CtcDecoder.isProbabilityDistribution(rowBuf, classes) ? 1 : -1;
+                model.probabilityOutput = probState;
+            }
+            boolean isProb = probState == 1;
+            CtcDecoder.Result[] decoded = new CtcDecoder.Result[batchSize];
+            int sliceSize = steps * classes;
+            for (int b = 0; b < batchSize; b++) {
+                decoded[b] = CtcDecoder.decodeFromBuffer(
+                        buffer, startPos + b * sliceSize, steps, classes, model.alphabet, rowBuf, isProb);
+            }
+            return decoded;
         }
     }
 
@@ -145,7 +179,6 @@ final class OcrRuntime {
         return tensor.getShape();
     }
 
-    /** Paddle exports carry their dictionary as the "character" custom metadata entry. */
     private static String[] embeddedAlphabet(OrtSession session) throws OrtException {
         OnnxModelMetadata metadata = session.getMetadata();
         String character = metadata.getCustomMetadataValue("character").orElse(null);

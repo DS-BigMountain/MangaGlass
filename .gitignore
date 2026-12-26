@@ -1,4 +1,3 @@
-# Only application sources, resources, build files, screenshots and the user guide belong in Git.
 /*
 !/.gitignore
 !/.gitattributes
@@ -12,28 +11,23 @@
 !/app/
 !/scripts/
 !/screenshots/
-
-# Documentation, verification evidence and design references stay in the local workspace.
 /docs/
-
+/__release_packages__/
+/.tools/
 /scripts/*
 !/scripts/build.ps1
-
 /gradle/*
 !/gradle/wrapper/
 /gradle/wrapper/*
 !/gradle/wrapper/gradle-wrapper.jar
 !/gradle/wrapper/gradle-wrapper.properties
-
 /app/*
 !/app/build.gradle.kts
 !/app/src/
 /app/src/*
 !/app/src/main/
-!/app/src/test/
-!/app/src/androidTest/
-
-# Generated files, local settings and credentials.
+/app/src/test/
+/app/src/androidTest/
 **/build/
 .gradle/
 .idea/

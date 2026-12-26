@@ -16,7 +16,6 @@ import android.media.projection.MediaProjection;
 import android.media.projection.MediaProjectionManager;
 import android.os.*;
 import android.view.*;
-import android.widget.TextView;
 import android.widget.Toast;
 import java.nio.ByteBuffer;
 import java.util.List;
@@ -26,8 +25,8 @@ public final class CaptureService extends Service {
     public static volatile boolean running;
     public static final String STOP = "com.mangaglass.app.STOP";
     public static final String SYNC_MODE = "com.mangaglass.app.SYNC_MODE";
-    private static final long MODE_SWITCH_HOLD_MS = 1500;
-    private static final long STOP_HOLD_MS = 3200;
+    private static final long MODE_SWITCH_HOLD_MS = FloatingBallTiming.MODE_SWITCH_HOLD_MS;
+    private static final long STOP_HOLD_MS = FloatingBallTiming.STOP_HOLD_MS;
     private static final long STATUS_DISMISS_MS = 2000;
     private enum ContinuousPhase { OFF, CAPTURING, TRANSLATING, SHOWING, WAIT_STABLE }
     private static final class EmptyOcrPageException extends IllegalStateException {
@@ -49,20 +48,23 @@ public final class CaptureService extends Service {
     private MediaProjection projection;
     private VirtualDisplay display;
     private ImageReader reader;
-    private TextView ball;
+    private FloatingBallView ball;
     private WindowManager.LayoutParams ballParams;
+    private BallEffectView effectView;
     private final FloatingBallPosition ballPosition=new FloatingBallPosition();
     private TranslationOverlay overlay;
     private Bitmap screenshot;
     private Future<?> job;
     private TranslationEngine engine;
     private TextTranslationEngine textEngine;
+    private Toast activeToast;
     private int width,height,rotation;
     private long captureToken = -1;
     private long captureRequestToken = -1;
     private TranslationTiming activeTiming;
-    private Runnable captureTimeout, captureAttempt, jobTimeout, stabilityTick, statusDismiss;
+    private Runnable captureTimeout, captureAttempt, jobTimeout, stabilityTick, statusDismiss, stopFallback;
     private boolean tearingDown;
+    private boolean closing;
     private boolean navigationRegistered;
     private boolean continuousMode;
     private boolean continuousActive;
@@ -82,9 +84,9 @@ public final class CaptureService extends Service {
     };
     private final BroadcastReceiver navigationReceiver=new BroadcastReceiver() {
         @Override public void onReceive(Context context,Intent intent) {
-            // System navigation/lock must dismiss the frozen page, not just hide its text.
             if (!tearingDown && (Intent.ACTION_CLOSE_SYSTEM_DIALOGS.equals(intent.getAction())
                     || Intent.ACTION_SCREEN_OFF.equals(intent.getAction()))) {
+                if (closing) { finishStop(); return; }
                 if (continuousMode) pauseContinuousMode();
                 else clearPage();
             }
@@ -121,9 +123,9 @@ public final class CaptureService extends Service {
         registerReceiver(navigationReceiver,events);
     }
     @Override public int onStartCommand(Intent intent,int flags,int startId) {
-        if (intent != null && STOP.equals(intent.getAction())) { stopSelf(); return START_NOT_STICKY; }
+        if (intent != null && STOP.equals(intent.getAction())) { finishStop(); return START_NOT_STICKY; }
         if (intent != null && SYNC_MODE.equals(intent.getAction())) {
-            if (projection != null) syncModeFromSettings();
+            if (projection != null && !closing) syncModeFromSettings();
             return START_NOT_STICKY;
         }
         if (projection != null) return START_NOT_STICKY;
@@ -135,7 +137,7 @@ public final class CaptureService extends Service {
             PendingIntent home = PendingIntent.getActivity(this,0,new Intent(this,MainActivity.class),PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
             PendingIntent stop = PendingIntent.getService(this,1,new Intent(this,CaptureService.class).setAction(STOP),PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
             Notification notification = new Notification.Builder(this,"capture").setSmallIcon(R.drawable.ic_app).setContentTitle("漫译悬浮球已开启")
-                    .setContentText("点球翻译 / 退出 · 长按 1.5 秒切模式").setContentIntent(home).setOngoing(true)
+                    .setContentText("点球翻译 / 退出 · 长按 0.75 秒切模式").setContentIntent(home).setOngoing(true)
                     .addAction(new Notification.Action.Builder(null,"停止",stop).build()).build();
             if (Build.VERSION.SDK_INT >= 29) startForeground(7,notification,ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION);
             else startForeground(7,notification);
@@ -301,80 +303,116 @@ public final class CaptureService extends Service {
         } catch (Exception ignored) { }
     }
     private void showBall() {
-        ball = new TextView(windowContext); ball.setGravity(Gravity.CENTER); ball.setTextSize(21); ball.setTextColor(Color.WHITE);
-        ball.setTypeface(Typeface.DEFAULT,Typeface.BOLD); ball.setElevation(Ui.dp(this,9));
-        ballParams = new WindowManager.LayoutParams(Ui.dp(this,54),Ui.dp(this,54),WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,PixelFormat.TRANSLUCENT);
-        ballParams.gravity=Gravity.TOP | Gravity.LEFT;
+        ball = new FloatingBallView(windowContext);
+        int ballSize = Ui.dp(this, FloatingBallView.WINDOW_SIZE_DP);
+        ballParams = new WindowManager.LayoutParams(ballSize, ballSize, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE, PixelFormat.TRANSLUCENT);
+        ballParams.gravity = Gravity.TOP | Gravity.LEFT;
         updateBallAppearance();
         placeBall();
         ball.setOnClickListener(v -> clickBall());
         ball.setOnTouchListener(new View.OnTouchListener() {
-            float startX,startY; int originalX,originalY,touchWidth,touchHeight,touchRotation; boolean moved,modeToggled,stopped;
-            final Runnable switchHold=() -> {
-                if (!moved && !stopped && touchWidth==width && touchHeight==height && touchRotation==rotation) {
-                    modeToggled=true;
+            float startX, startY;
+            int originalX, originalY, touchWidth, touchHeight, touchRotation;
+            boolean moved, modeToggled, stopped;
+            final Runnable switchHold = () -> {
+                if (!closing && !moved && !stopped && touchWidth == width && touchHeight == height && touchRotation == rotation) {
+                    modeToggled = true;
                     ball.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
                     toggleOperationMode(true);
+                    ball.triggerModeSwitchPop(continuousMode);
+                    emitModeWave(continuousMode);
                 }
             };
-            final Runnable stopHold=() -> {
-                if (!moved && touchWidth==width && touchHeight==height && touchRotation==rotation) {
-                    stopped=true;
+            final Runnable stopHold = () -> {
+                if (!closing && !moved && touchWidth == width && touchHeight == height && touchRotation == rotation) {
+                    stopped = true;
                     if (modeToggled) new Settings(CaptureService.this).saveContinuousMode(!continuousMode);
-                    toast("漫译已停止");
-                    stopSelf();
+                    beginShatterStop();
                 }
             };
-            @Override public boolean onTouch(View v,MotionEvent event) {
-                if (event.getActionMasked()==MotionEvent.ACTION_OUTSIDE) {
+            @Override public boolean onTouch(View v, MotionEvent event) {
+                if (event.getActionMasked() == MotionEvent.ACTION_OUTSIDE) {
                     handleOutsideTouch();
                     return false;
                 }
-                if(event.getActionMasked()!=MotionEvent.ACTION_DOWN && (touchWidth!=width || touchHeight!=height || touchRotation!=rotation)) {
-                    main.removeCallbacks(switchHold); main.removeCallbacks(stopHold); return true;
+                if (closing) return true;
+                if (event.getActionMasked() != MotionEvent.ACTION_DOWN
+                        && (touchWidth != width || touchHeight != height || touchRotation != rotation)) {
+                    main.removeCallbacks(switchHold);
+                    main.removeCallbacks(stopHold);
+                    ball.cancelHold();
+                    return true;
                 }
-                switch(event.getActionMasked()) {
+                switch (event.getActionMasked()) {
                     case MotionEvent.ACTION_DOWN:
-                        startX=event.getRawX(); startY=event.getRawY(); originalX=ballParams.x; originalY=ballParams.y;
-                        moved=false; modeToggled=false; stopped=false;
-                        touchWidth=width; touchHeight=height; touchRotation=rotation;
-                        main.postDelayed(switchHold,MODE_SWITCH_HOLD_MS);
-                        main.postDelayed(stopHold,STOP_HOLD_MS);
+                        startX = event.getRawX();
+                        startY = event.getRawY();
+                        originalX = ballParams.x;
+                        originalY = ballParams.y;
+                        moved = false;
+                        modeToggled = false;
+                        stopped = false;
+                        touchWidth = width;
+                        touchHeight = height;
+                        touchRotation = rotation;
+                        ball.startHold(!continuousMode);
+                        main.postDelayed(switchHold, MODE_SWITCH_HOLD_MS);
+                        main.postDelayed(stopHold, STOP_HOLD_MS);
                         return true;
                     case MotionEvent.ACTION_MOVE:
-                        if (Math.hypot(event.getRawX()-startX,event.getRawY()-startY)>ViewConfiguration.get(CaptureService.this).getScaledTouchSlop()) {
-                            moved=true; main.removeCallbacks(switchHold); main.removeCallbacks(stopHold);
+                        if (Math.hypot(event.getRawX() - startX, event.getRawY() - startY)
+                                > ViewConfiguration.get(CaptureService.this).getScaledTouchSlop()) {
+                            moved = true;
+                            main.removeCallbacks(switchHold);
+                            main.removeCallbacks(stopHold);
+                            ball.cancelHold();
                         }
                         if (moved) {
-                            ballParams.x=Math.max(0,Math.min(width-ballParams.width,originalX+(int)(event.getRawX()-startX)));
-                            ballParams.y=Math.max(Ui.dp(CaptureService.this,24),Math.min(height-ballParams.height-Ui.dp(CaptureService.this,32),originalY+(int)(event.getRawY()-startY)));
+                            int pad = Ui.dp(CaptureService.this, FloatingBallView.PAD_DP);
+                            int minY = Math.max(0, Ui.dp(CaptureService.this, 24) - pad);
+                            int bottomMargin = Math.max(0, Ui.dp(CaptureService.this, 32) - pad);
+                            ballParams.x = Math.max(0, Math.min(width - ballParams.width, originalX + (int) (event.getRawX() - startX)));
+                            ballParams.y = Math.max(minY, Math.min(height - ballParams.height - bottomMargin, originalY + (int) (event.getRawY() - startY)));
                             updateBall();
-                        } return true;
+                        }
+                        return true;
                     case MotionEvent.ACTION_UP:
-                        main.removeCallbacks(switchHold); main.removeCallbacks(stopHold);
+                        main.removeCallbacks(switchHold);
+                        main.removeCallbacks(stopHold);
+                        ball.cancelHold();
                         if (moved) rememberBall();
                         else if (!modeToggled && !stopped) v.performClick();
                         return true;
                     case MotionEvent.ACTION_CANCEL:
-                        main.removeCallbacks(switchHold); main.removeCallbacks(stopHold);
-                        if(moved) rememberBall();
+                        main.removeCallbacks(switchHold);
+                        main.removeCallbacks(stopHold);
+                        ball.cancelHold();
+                        if (moved) rememberBall();
                         return true;
-                    default: return true;
+                    default:
+                        return true;
                 }
             }
         });
-        windows.addView(ball,ballParams);
+        windows.addView(ball, ballParams);
     }
     private void placeBall() {
-        if(ballParams==null) return;
-        int[] point=ballPosition.place(width,height,ballParams.width,ballParams.height,
-                Ui.dp(windowContext,6),Ui.dp(windowContext,24),Ui.dp(windowContext,32));
-        ballParams.x=point[0]; ballParams.y=point[1]; updateBall();
+        if (ballParams == null) return;
+        int pad = Ui.dp(windowContext, FloatingBallView.PAD_DP);
+        int edge = Math.max(0, Ui.dp(windowContext, 6) - pad);
+        int top = Math.max(0, Ui.dp(windowContext, 24) - pad);
+        int bottom = Math.max(0, Ui.dp(windowContext, 32) - pad);
+        int[] point = ballPosition.place(width, height, ballParams.width, ballParams.height, edge, top, bottom);
+        ballParams.x = point[0];
+        ballParams.y = point[1];
+        updateBall();
     }
     private void rememberBall() {
-        ballPosition.remember(ballParams.x,ballParams.y,width,height,ballParams.width,ballParams.height,
-                Ui.dp(windowContext,24),Ui.dp(windowContext,32));
+        int pad = Ui.dp(windowContext, FloatingBallView.PAD_DP);
+        int top = Math.max(0, Ui.dp(windowContext, 24) - pad);
+        int bottom = Math.max(0, Ui.dp(windowContext, 32) - pad);
+        ballPosition.remember(ballParams.x, ballParams.y, width, height, ballParams.width, ballParams.height, top, bottom);
         placeBall();
     }
     private void updateBall() { if (ball != null && ball.isAttachedToWindow()) { try { windows.updateViewLayout(ball,ballParams); } catch (Exception e) { stopSelf(); } } }
@@ -382,26 +420,109 @@ public final class CaptureService extends Service {
         if (ball == null || ballParams == null) return;
         if (!continuousMode) {
             boolean active = gate.state() != SessionGate.State.IDLE;
-            ball.setBackground(Ui.shape(Ui.GREEN, 28, this));
-            ball.setText(active ? "×" : "译");
-            ball.setContentDescription("漫译悬浮球，单次模式；点击翻译或退出，拖动移动，长按 1.5 秒切到连续模式，长按 3 秒停止服务");
+            ball.setAppearance(Ui.GREEN, active ? "×" : "译", false);
+            ball.setContentDescription("漫译悬浮球，单次模式；点击翻译或退出，拖动移动，长按 0.75 秒切到连续模式，长按 1.5 秒停止服务");
             ballParams.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
         } else if (!continuousActive) {
-            ball.setBackground(Ui.shape(Ui.CONTINUOUS, 28, this));
-            ball.setText("连");
-            ball.setContentDescription("漫译悬浮球，连续模式待机；点击开始连续翻译，拖动移动，长按 1.5 秒切回单次模式，长按 3 秒停止服务");
+            ball.setAppearance(Ui.CONTINUOUS, "连", false);
+            ball.setContentDescription("漫译悬浮球，连续模式待机；点击开始连续翻译，拖动移动，长按 0.75 秒切回单次模式，长按 1.5 秒停止服务");
             ballParams.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE;
         } else {
-            ball.setBackground(Ui.borderedShape(Ui.CONTINUOUS, Color.WHITE, 2f, 28, this));
-            ball.setText("停");
-            ball.setContentDescription("漫译悬浮球，连续模式运行中；点击暂停，长按 1.5 秒切回单次模式，长按 3 秒停止服务");
+            ball.setAppearance(Ui.CONTINUOUS, "停", true);
+            ball.setContentDescription("漫译悬浮球，连续模式运行中；点击暂停，长按 0.75 秒切回单次模式，长按 1.5 秒停止服务");
             ballParams.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                     | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
                     | WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH;
         }
         updateBall();
     }
+    private BallEffectView ensureEffectView() {
+        if (effectView == null) {
+            effectView = new BallEffectView(windowContext, this::detachEffectViewIfIdle);
+            effectView.setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                    | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
+        }
+        if (!effectView.isAttachedToWindow()) {
+            windows.addView(effectView, overlayParams(true));
+        }
+        return effectView;
+    }
+    private void detachEffectViewIfIdle() {
+        if (effectView != null && effectView.isIdle()) {
+            detachEffectView();
+        }
+    }
+    private void detachEffectView() {
+        if (effectView != null) {
+            effectView.release();
+            if (effectView.isAttachedToWindow()) {
+                try { windows.removeViewImmediate(effectView); } catch (Exception ignored) { }
+            }
+            effectView = null;
+        }
+    }
+    private void clearWaveEffects() {
+        if (effectView != null && !effectView.hasActiveShatter()) {
+            detachEffectView();
+        }
+    }
+    private void emitModeWave(boolean nowContinuous) {
+        if (tearingDown || closing || ball == null || !ball.isAttachedToWindow()) return;
+        try {
+            float[] center = new float[2];
+            ball.centerOnScreen(center);
+            int accent = nowContinuous ? 0xff169c6d : 0xff4c596b;
+            int crest = nowContinuous ? 0xffb8ffe4 : 0xffeef4fc;
+            ensureEffectView().launchWave(center[0], center[1], ball.visualRadiusPx(), accent, crest);
+        } catch (Exception ignored) { }
+    }
+    private void beginShatterStop() {
+        if (closing || tearingDown) return;
+        closing = true;
+        cancelActiveWork();
+        detachOverlay();
+        continuousActive = false;
+        continuousPhase = ContinuousPhase.OFF;
+        stabilityTracker.stop();
+        if (stabilityTick != null) main.removeCallbacks(stabilityTick);
+        toastShort("漫译已停止");
+        if (ball == null || !ball.isAttachedToWindow()) {
+            finishStop();
+            return;
+        }
+        ball.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
+        ball.cancelHold();
+        try {
+            float[] center = new float[2];
+            ball.centerOnScreen(center);
+            float radius = ball.visualRadiusPx();
+            Bitmap snapshot = ball.captureSnapshot();
+            int accent = continuousMode ? Ui.CONTINUOUS : Ui.GREEN;
+            boolean alreadyLaidOut = effectView != null && effectView.isAttachedToWindow() && effectView.getWidth() > 0;
+            BallEffectView target = ensureEffectView();
+            target.launchShatter(center[0], center[1], radius, snapshot, accent, () -> main.post(this::finishStop));
+            if (alreadyLaidOut) {
+                ball.setVisibility(View.INVISIBLE);
+            } else {
+                target.postOnAnimation(() -> {
+                    if (ball != null) ball.setVisibility(View.INVISIBLE);
+                });
+            }
+            stopFallback = this::finishStop;
+            main.postDelayed(stopFallback, FloatingBallTiming.SHATTER_DURATION_MS + 260L);
+        } catch (Exception e) {
+            finishStop();
+        }
+    }
+    private void finishStop() {
+        if (stopFallback != null) {
+            main.removeCallbacks(stopFallback);
+            stopFallback = null;
+        }
+        if (!tearingDown) stopSelf();
+    }
     private void syncModeFromSettings() {
+        if (closing) return;
         boolean target = new Settings(this).continuousMode();
         if (target != continuousMode) setOperationMode(target, false);
     }
@@ -416,15 +537,16 @@ public final class CaptureService extends Service {
         continuousMode = nextContinuous;
         updateBallAppearance();
         if (notifyUser) {
-            toast(nextContinuous ? "已切到连续翻译模式，点击悬浮球开始" : "已切到单次翻译模式");
+            toastShort(nextContinuous ? "已切到连续翻译模式，点击悬浮球开始" : "已切到单次翻译模式");
         }
     }
     private void clickBall() {
+        if (closing) return;
         if (continuousMode) {
             if (continuousActive) { pauseContinuousMode(); return; }
             try {
                 syncDisplay();
-                if (tearingDown || reader == null) return;
+                if (tearingDown || closing || reader == null) return;
                 Settings settings = new Settings(this);
                 if (!settings.profile().ready()) { toast("请回到漫译配置 AI 截图翻译 API"); return; }
                 continuousActive = true;
@@ -437,9 +559,10 @@ public final class CaptureService extends Service {
         long tappedAt=System.nanoTime()/1_000_000,wallTime=System.currentTimeMillis();
         try {
             syncDisplay();
-            if (tearingDown || reader==null) return;
+            if (tearingDown || closing || reader==null) return;
             Settings settings=new Settings(this);
             if (!settings.profile().ready()) { toast("请回到漫译配置 AI 截图翻译 API"); return; }
+            clearWaveEffects();
             long token=gate.begin();
             captureRequestToken=token;
             activeTiming=new TranslationTiming(wallTime,tappedAt,() -> System.nanoTime()/1_000_000);
@@ -464,9 +587,10 @@ public final class CaptureService extends Service {
         } catch(Exception e) { fail("无法显示翻译层，请检查悬浮窗权限"); }
     }
     private void beginContinuousCapture() {
-        if (!continuousMode || !continuousActive || tearingDown || reader == null) return;
+        if (!continuousMode || !continuousActive || tearingDown || closing || reader == null) return;
         cancelActiveWork();
         detachOverlay();
+        clearWaveEffects();
         gate.reset();
         if (lastLayoutWidth != width || lastLayoutHeight != height || lastLayoutRotation != rotation) {
             invalidateContinuousCache();
@@ -725,7 +849,7 @@ public final class CaptureService extends Service {
         lastShowingCheckAt = 0;
     }
     private void handleOutsideTouch() {
-        if (!continuousMode || !continuousActive || tearingDown) return;
+        if (!continuousMode || !continuousActive || tearingDown || closing) return;
         if (continuousPhase == ContinuousPhase.WAIT_STABLE) {
             startStabilityWatch(false);
             return;
@@ -828,10 +952,15 @@ public final class CaptureService extends Service {
     private void clearPage() {
         cancelActiveWork();
         detachOverlay();
-        if(ball!=null) { ball.setVisibility(View.VISIBLE); if(!tearingDown) updateBallAppearance(); }
+        if (ball != null && !closing) {
+            ball.setVisibility(View.VISIBLE);
+            if (!tearingDown) updateBallAppearance();
+        }
     }
     private void resize(int w,int h) {
         if(tearingDown || display==null) return;
+        if(closing) { finishStop(); return; }
+        clearWaveEffects();
         invalidateContinuousCache();
         boolean pending=!continuousMode && overlay!=null && screenshot==null && gate.current(captureRequestToken);
         // Resizing a surface can itself trigger another projection size callback.
@@ -861,9 +990,11 @@ public final class CaptureService extends Service {
     }
     private boolean syncDisplay() {
         if (tearingDown || display==null) return false;
+        if (closing) { finishStop(); return false; }
         Point size=screenSize(); int currentRotation=windows.getDefaultDisplay().getRotation();
         boolean sizeChanged=size.x!=width || size.y!=height;
         if (!sizeChanged && currentRotation==rotation) return false;
+        clearWaveEffects();
         rotation=currentRotation;
         if (sizeChanged) resize(size.x,size.y);
         else {
@@ -881,12 +1012,15 @@ public final class CaptureService extends Service {
         main.post(() -> syncDisplay());
     }
     @Override public void onDestroy() {
-        tearingDown=true; running=false; continuousActive=false; continuousPhase=ContinuousPhase.OFF;
-        stabilityTracker.stop(); invalidateContinuousCache(); clearPage(); gate.stop(); main.removeCallbacksAndMessages(null);
+        tearingDown=true; closing=true; running=false; continuousActive=false; continuousPhase=ContinuousPhase.OFF;
+        stabilityTracker.stop(); invalidateContinuousCache(); clearPage(); detachEffectView(); gate.stop(); main.removeCallbacksAndMessages(null);
         if(displays!=null) displays.unregisterDisplayListener(displayListener);
         if(navigationRegistered) { unregisterReceiver(navigationReceiver); navigationRegistered=false; }
         TranslationTileService.refresh(this);
-        if(ball!=null && ball.isAttachedToWindow()) windows.removeViewImmediate(ball);
+        if(ball!=null) {
+            ball.release();
+            if(ball.isAttachedToWindow()) windows.removeViewImmediate(ball);
+        }
         if(display!=null) display.release();
         if(reader!=null) reader.close();
         if(projection!=null) { projection.unregisterCallback(projectionCallback); projection.stop(); }
@@ -895,6 +1029,12 @@ public final class CaptureService extends Service {
         try { worker.execute(OcrEngine::release); } catch (java.util.concurrent.RejectedExecutionException ignored) { }
         worker.shutdown(); stopForeground(STOP_FOREGROUND_REMOVE); super.onDestroy();
     }
-    private void toast(String value) { Toast.makeText(this,value,Toast.LENGTH_LONG).show(); }
+    private void toast(String value) { showToast(value, Toast.LENGTH_LONG); }
+    private void toastShort(String value) { showToast(value, Toast.LENGTH_SHORT); }
+    private void showToast(String value, int duration) {
+        if (activeToast != null) activeToast.cancel();
+        activeToast = Toast.makeText(this, value, duration);
+        activeToast.show();
+    }
     @Override public IBinder onBind(Intent intent) { return null; }
 }
