@@ -14,8 +14,8 @@ android {
         applicationId = "com.mangaglass.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 18
-        versionName = "V1.6.3"
+        versionCode = 19
+        versionName = "V1.6.4"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
     compileOptions {

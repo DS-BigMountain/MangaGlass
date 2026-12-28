@@ -42,6 +42,7 @@ public final class CaptureService extends Service {
     });
     private final SessionGate gate = new SessionGate();
     private final ContinuousStabilityTracker stabilityTracker = new ContinuousStabilityTracker();
+    private final CaptureRecovery recovery = new CaptureRecovery();
     private Context windowContext;
     private DisplayManager displays;
     private WindowManager windows;
@@ -61,10 +62,13 @@ public final class CaptureService extends Service {
     private int width,height,rotation;
     private long captureToken = -1;
     private long captureRequestToken = -1;
+    private long pendingRefreshToken = -1;
+    private long pendingRefreshDelay;
     private TranslationTiming activeTiming;
-    private Runnable captureTimeout, captureAttempt, jobTimeout, stabilityTick, statusDismiss, stopFallback;
+    private Runnable captureTimeout, captureAttempt, captureRecovery, surfaceReattach, jobTimeout, stabilityTick, statusDismiss, stopFallback;
     private boolean tearingDown;
     private boolean closing;
+    private boolean surfaceDetached;
     private boolean navigationRegistered;
     private boolean continuousMode;
     private boolean continuousActive;
@@ -95,12 +99,46 @@ public final class CaptureService extends Service {
 
     private final MediaProjection.Callback projectionCallback = new MediaProjection.Callback() {
         @Override public void onStop() {
-            if (!tearingDown) { toast("屏幕捕获已结束，回到漫译可重新开启"); stopSelf(); }
+            handleProjectionDead();
         }
         @Override public void onCapturedContentResize(int w,int h) {
             if (display != null && w > 0 && h > 0 && (w != width || h != height)) resize(w,h);
         }
+        @Override public void onCapturedContentVisibilityChanged(boolean isVisible) {
+            if (tearingDown) return;
+            if (recovery.onCapturedContentVisibilityChanged(isVisible)) {
+                maybeProactiveSurfaceRefresh();
+            }
+        }
     };
+    private final VirtualDisplay.Callback virtualDisplayCallback = new VirtualDisplay.Callback() {
+        @Override public void onPaused() {
+            if (tearingDown) return;
+            recovery.onDisplayPaused(SystemClock.uptimeMillis());
+        }
+        @Override public void onResumed() {
+            if (tearingDown) return;
+            if (recovery.onDisplayResumed(SystemClock.uptimeMillis())) {
+                maybeProactiveSurfaceRefresh();
+            }
+        }
+        @Override public void onStopped() {
+            handleProjectionDead();
+        }
+    };
+    private void handleProjectionDead() {
+        if (!tearingDown) {
+            toast("屏幕捕获已结束，回到漫译可重新开启");
+            stopSelf();
+        }
+    }
+    private void maybeProactiveSurfaceRefresh() {
+        if (tearingDown || closing || display == null) return;
+        if (continuousMode && continuousActive
+                && (continuousPhase == ContinuousPhase.WAIT_STABLE || continuousPhase == ContinuousPhase.SHOWING)) {
+            beginSurfaceRefresh(-1, 0);
+        }
+    }
     @Override public void onCreate() {
         super.onCreate();
         displays = getSystemService(DisplayManager.class);
@@ -150,7 +188,7 @@ public final class CaptureService extends Service {
             rotation=windows.getDefaultDisplay().getRotation();
             reader = newReader(width,height);
             display = projection.createVirtualDisplay("MangaGlass",width,height,windowContext.getResources().getConfiguration().densityDpi,
-                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,reader.getSurface(),null,main);
+                    DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,reader.getSurface(),virtualDisplayCallback,main);
             showBall(); running = true; TranslationTileService.refresh(this);
             // Warm up bundled OCR models and API DNS in the background so the first tap feels instant.
             Settings initSettings = new Settings(this);
@@ -199,6 +237,8 @@ public final class CaptureService extends Service {
                 long token = captureToken; captureToken = -1;
                 if(activeTiming!=null) activeTiming.enter(TranslationTiming.Stage.CAPTURE_PROCESS);
                 if (captureTimeout != null) main.removeCallbacks(captureTimeout);
+                if (captureRecovery != null) main.removeCallbacks(captureRecovery);
+                recovery.onFrameCaptured();
                 ByteBuffer raw=plane.getBuffer(); ByteBuffer packed=ByteBuffer.allocateDirect(frameWidth*frameHeight*4);
                 for (int row=0;row<frameHeight;row++) {
                     raw.limit(raw.capacity()); raw.position(row*plane.getRowStride()); raw.limit(raw.position()+frameWidth*4); packed.put(raw);
@@ -581,9 +621,14 @@ public final class CaptureService extends Service {
             captureToken=-2; ball.setVisibility(View.INVISIBLE);
             // Initially the transparent overlay only intercepts touches. No status pixels can enter the screenshot.
             overlay.progress("");
-            captureTimeout=() -> { if (gate.current(token) && screenshot==null) fail("没有收到屏幕画面，请重新授权；受保护内容无法截取"); };
-            main.postDelayed(captureTimeout,4000);
-            queueCapture(token,220);
+            captureTimeout=() -> {
+                if (gate.current(token) && screenshot==null) {
+                    recovery.onCaptureTimeout();
+                    fail("没有收到屏幕画面，请重新授权；受保护内容无法截取");
+                }
+            };
+            main.postDelayed(captureTimeout,CaptureRecovery.CAPTURE_TIMEOUT_MS);
+            startCaptureAttempt(token,220);
         } catch(Exception e) { fail("无法显示翻译层，请检查悬浮窗权限"); }
     }
     private void beginContinuousCapture() {
@@ -605,11 +650,12 @@ public final class CaptureService extends Service {
         captureToken = -2;
         captureTimeout = () -> {
             if (gate.current(token) && screenshot == null) {
+                recovery.onCaptureTimeout();
                 handleFailure("没有收到屏幕画面，请重新授权；受保护内容无法截取");
             }
         };
-        main.postDelayed(captureTimeout, 4000);
-        queueCapture(token, 160);
+        main.postDelayed(captureTimeout, CaptureRecovery.CAPTURE_TIMEOUT_MS);
+        startCaptureAttempt(token, 160);
     }
     private void attachContinuousProgressOverlay() {
         detachOverlay();
@@ -626,6 +672,7 @@ public final class CaptureService extends Service {
     }
     private void captureFrame(long token) {
         if (!gate.current(token) || screenshot!=null) return;
+        if (surfaceDetached) return;
         if (!continuousMode) {
             if (overlay==null) return;
             if (overlay.getWidth()==0 || overlay.getHeight()==0) {
@@ -643,6 +690,89 @@ public final class CaptureService extends Service {
             return;
         }
         captureToken=token; imageAvailable(reader);
+    }
+    private void startCaptureAttempt(long token, long settleDelay) {
+        if (captureRecovery != null) main.removeCallbacks(captureRecovery);
+        if (surfaceDetached || recovery.shouldRefreshBeforeCapture()) {
+            beginSurfaceRefresh(token, settleDelay);
+            return;
+        }
+        queueCapture(token, settleDelay);
+        captureRecovery = () -> {
+            if (!tearingDown && !closing && gate.current(token) && screenshot == null
+                    && recovery.shouldRecoverStalledCapture(token)) {
+                beginSurfaceRefresh(token, settleDelay);
+            }
+        };
+        main.postDelayed(captureRecovery, CaptureRecovery.RECOVERY_WATCHDOG_MS);
+    }
+    private void beginSurfaceRefresh(long token, long settleDelay) {
+        if (tearingDown || display == null) return;
+        if (captureAttempt != null) main.removeCallbacks(captureAttempt);
+        if (captureRecovery != null) main.removeCallbacks(captureRecovery);
+        if (token >= 0) captureToken = -2;
+        recovery.onSurfaceRefreshed(token);
+        pendingRefreshToken = token;
+        pendingRefreshDelay = settleDelay;
+        if (!surfaceDetached) {
+            surfaceDetached = true;
+            recovery.onInternalSurfaceSwap(SystemClock.uptimeMillis());
+            try {
+                display.setSurface(null);
+            } catch (RuntimeException e) {
+                surfaceDetached = false;
+                pendingRefreshToken = -1;
+                handleProjectionDead();
+                return;
+            }
+        }
+        if (surfaceReattach != null) main.removeCallbacks(surfaceReattach);
+        surfaceReattach = this::completeSurfaceRefresh;
+        main.postDelayed(surfaceReattach, CaptureRecovery.SURFACE_DETACH_MS);
+    }
+    private void completeSurfaceRefresh() {
+        surfaceReattach = null;
+        if (tearingDown || display == null) {
+            surfaceDetached = false;
+            pendingRefreshToken = -1;
+            return;
+        }
+        long token = pendingRefreshToken;
+        long delay = pendingRefreshDelay;
+        pendingRefreshToken = -1;
+        pendingRefreshDelay = 0;
+        Point size = screenSize();
+        int targetW = size.x > 0 ? size.x : width;
+        int targetH = size.y > 0 ? size.y : height;
+        ImageReader next = newReader(targetW, targetH);
+        try {
+            recovery.onInternalSurfaceSwap(SystemClock.uptimeMillis());
+            display.resize(targetW, targetH, windowContext.getResources().getConfiguration().densityDpi);
+            display.setSurface(next.getSurface());
+        } catch (RuntimeException e) {
+            next.close();
+            surfaceDetached = false;
+            handleProjectionDead();
+            return;
+        }
+        surfaceDetached = false;
+        ImageReader old = reader;
+        reader = next;
+        width = targetW;
+        height = targetH;
+        if (old != null) {
+            old.setOnImageAvailableListener(null, null);
+            old.close();
+        }
+        if (token >= 0 && gate.current(token) && screenshot == null) {
+            queueCapture(token, delay);
+        }
+    }
+    private void drainReader() {
+        if (reader == null) return;
+        try (Image ignored = reader.acquireLatestImage()) {
+            // Release frames queued while captureToken == -2 so ImageReader cannot stall.
+        } catch (RuntimeException ignored) { }
     }
     private void queueCapture(long token,long delay) {
         if (captureAttempt!=null) main.removeCallbacks(captureAttempt);
@@ -801,8 +931,11 @@ public final class CaptureService extends Service {
     }
     private void cancelActiveWork() {
         finishTiming(false);
+        boolean wasHeld = captureToken == -2;
         gate.reset(); captureToken=-1; captureRequestToken=-1;
+        pendingRefreshToken = -1;
         if(captureAttempt!=null) main.removeCallbacks(captureAttempt);
+        if(captureRecovery!=null) main.removeCallbacks(captureRecovery);
         if(captureTimeout!=null) main.removeCallbacks(captureTimeout);
         if(jobTimeout!=null) main.removeCallbacks(jobTimeout);
         if(statusDismiss!=null) { main.removeCallbacks(statusDismiss); statusDismiss=null; }
@@ -811,6 +944,7 @@ public final class CaptureService extends Service {
         if(job!=null) { job.cancel(true); job=null; }
         pendingPageSample = null;
         recycleScreenshot();
+        if (wasHeld) drainReader();
     }
     private void detachOverlay() {
         if(statusDismiss!=null) { main.removeCallbacks(statusDismiss); statusDismiss=null; }
@@ -869,6 +1003,9 @@ public final class CaptureService extends Service {
         if (ball != null) ball.setVisibility(View.VISIBLE);
         continuousPhase = ContinuousPhase.WAIT_STABLE;
         startStabilityWatch(hadVisibleOverlay);
+        if (recovery.shouldRefreshBeforeCapture() && !surfaceDetached) {
+            beginSurfaceRefresh(-1, 0);
+        }
     }
     private void startStabilityWatch(boolean hadVisibleOverlay) {
         if (stabilityTick != null) main.removeCallbacks(stabilityTick);
@@ -977,16 +1114,21 @@ public final class CaptureService extends Service {
         } catch(Exception e) { toast("屏幕尺寸变化，请重新开启漫译"); stopSelf(); }
     }
     private void replaceSurface(int w,int h) {
+        if (surfaceReattach != null) { main.removeCallbacks(surfaceReattach); surfaceReattach = null; }
+        surfaceDetached = false;
+        pendingRefreshToken = -1;
         ImageReader next=newReader(w,h);
         try {
             // Pause mirroring before changing both logical and surface dimensions, so
             // the old surface's letterbox transform cannot bleed into the new reader.
+            recovery.onInternalSurfaceSwap(SystemClock.uptimeMillis());
             display.setSurface(null);
             display.resize(w,h,windowContext.getResources().getConfiguration().densityDpi);
             display.setSurface(next.getSurface());
         } catch(RuntimeException e) { next.close(); throw e; }
+        recovery.onSurfaceRefreshed(-1);
         ImageReader old=reader; reader=next; width=w; height=h;
-        old.setOnImageAvailableListener(null,null); old.close();
+        if (old != null) { old.setOnImageAvailableListener(null,null); old.close(); }
     }
     private boolean syncDisplay() {
         if (tearingDown || display==null) return false;
@@ -1000,7 +1142,14 @@ public final class CaptureService extends Service {
         else {
             invalidateContinuousCache();
             if (continuousMode && continuousActive) enterStabilityWatch();
-            else if (overlay!=null && screenshot==null && gate.current(captureRequestToken)) queueCapture(captureRequestToken,220);
+            else if (overlay!=null && screenshot==null && gate.current(captureRequestToken)) {
+                if (surfaceDetached) {
+                    pendingRefreshToken = captureRequestToken;
+                    pendingRefreshDelay = 220;
+                } else {
+                    queueCapture(captureRequestToken,220);
+                }
+            }
             else clearPage(); // A 180-degree turn also invalidates the frozen frame.
         }
         placeBall();
