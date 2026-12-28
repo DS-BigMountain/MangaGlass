@@ -1,6 +1,7 @@
 /*
 !/.gitignore
 !/.gitattributes
+!/LICENSE
 !/README.md
 !/build.gradle.kts
 !/settings.gradle.kts
@@ -11,11 +12,13 @@
 !/app/
 !/scripts/
 !/screenshots/
+!/third_party/
 /docs/
 /__release_packages__/
 /.tools/
 /scripts/*
 !/scripts/build.ps1
+!/scripts/Get-OcrModels.ps1
 /gradle/*
 !/gradle/wrapper/
 /gradle/wrapper/*
@@ -26,6 +29,9 @@
 !/app/src/
 /app/src/*
 !/app/src/main/
+/app/src/main/assets/models/*.onnx
+/app/src/main/assets/models/ppocrv6_dict.txt
+/app/src/main/assets/models/*.download
 /app/src/test/
 /app/src/androidTest/
 **/build/

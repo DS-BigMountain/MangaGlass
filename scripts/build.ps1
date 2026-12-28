@@ -1,5 +1,6 @@
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
+& (Join-Path $PSScriptRoot 'Get-OcrModels.ps1') -ProjectRoot $projectRoot
 Push-Location -LiteralPath $projectRoot
 try {
     $env:GRADLE_USER_HOME = Join-Path $projectRoot '.tools/gradle-home'

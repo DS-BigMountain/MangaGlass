@@ -1,0 +1,22 @@
+Third-party OCR and runtime dependencies for MangaGlass
+
+ONNX Runtime Android 1.31.1 (Microsoft, MIT):
+https://github.com/microsoft/onnxruntime
+
+OkHttp 4.12.0 (Square, Apache-2.0):
+https://github.com/square/okhttp
+
+PaddleOCR PP-OCRv5 and PP-LCNet text-line orientation (PaddleOCR, Apache-2.0):
+https://github.com/PaddlePaddle/PaddleOCR
+ONNX conversions distributed by RapidOCR (Apache-2.0):
+https://www.modelscope.cn/models/RapidAI/RapidOCR/files?Revision=v3.10.0
+https://github.com/RapidAI/RapidOCR
+Models: ch_PP-OCRv5_det_mobile (det.onnx), ch_PP-OCRv5_rec_mobile (rec-ja.onnx),
+en_PP-OCRv5_rec_mobile (rec-en.onnx), korean_PP-OCRv5_rec_mobile (rec-ko.onnx),
+ch_PP-LCNet_x1_0_textline_ori_cls_server (cls.onnx).
+
+PP-OCRv6_manga ONNX models and dictionary (Kellenok, Apache-2.0):
+https://huggingface.co/Kellenok/PP-OCRv6_manga
+Models: manga_det.onnx, manga_rec.onnx, ppocrv6_dict.txt.
+
+Pinned source URLs and SHA256 values are in scripts/Get-OcrModels.ps1 and app/build.gradle.kts.
